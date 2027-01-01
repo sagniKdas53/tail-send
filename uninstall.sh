@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Removes Tail Send and puts back what the installer changed. Received files stay.
+# Removes Tail Send and puts back what the installer changed. Received files stay, and so do your
+# settings and icon, in case you install it again.
 set -uo pipefail
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}"
@@ -21,6 +22,7 @@ fi
 rm -f "$CONFIG/autostart/tail-send-tray.desktop" "$DATA/applications/tail-send-tray.desktop"
 rm -f "$DATA/Thunar/sendto/tail-send.desktop" "$DATA/kio/servicemenus/tail-send.desktop" \
       "$DATA/kservices5/ServiceMenus/tail-send.desktop" "$HOME/.local/bin/tail-send"
-rm -rf "$APP" "$CONFIG/tail-send" "${XDG_CACHE_HOME:-$HOME/.cache}/tail-send" \
+rm -f "$CONFIG/tail-send/previous-operator" "$CONFIG/tail-send/pinned-defaults.json"
+rm -rf "$APP" "${XDG_CACHE_HOME:-$HOME/.cache}/tail-send" \
        "${XDG_STATE_HOME:-$HOME/.local/state}/tail-send"
-echo "Tail Send is removed."
+echo "Tail Send is removed. Your settings are still in $CONFIG/tail-send"

@@ -227,7 +227,7 @@ class OwnIcon(Base):
         self.assertIsNone(self.iconset.chosen())
         self.iconset.choose(self.picture("a.svg", "red"))
         first, name = self.iconset.chosen()
-        self.assertEqual(sorted(os.listdir(first)), [f"{name}-{s}.png" for s in ("busy", "off", "on")])
+        self.assertEqual(sorted(os.listdir(first)), [f"{name}-{s}.png" for s in ("busy", "off", "on")] + ["original.svg"])
         self.iconset.choose(self.picture("b.svg", "blue"))
         self.assertNotEqual(self.iconset.chosen()[0], first)
         self.assertFalse(os.path.exists(first))

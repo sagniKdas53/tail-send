@@ -45,8 +45,10 @@ class Icon:
         library = find_indicator()
         self.indicator = self.status = None
         if library:
+            # XFCE's indicator plugin sorts by this name, capitals first. System icons such as
+            # blueman and nm-applet are lowercase, so this stays among the apps, next to MEGAsync.
             self.indicator = library.Indicator.new_with_path(
-                "tail-send", self.base + "-off", library.IndicatorCategory.COMMUNICATIONS, self.folder)
+                "TailSend", self.base + "-off", library.IndicatorCategory.APPLICATION_STATUS, self.folder)
             self.indicator.set_status(library.IndicatorStatus.ACTIVE)
             self.indicator.set_title("Tail Send")
         else:

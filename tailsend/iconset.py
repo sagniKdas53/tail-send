@@ -1,6 +1,7 @@
 """Your own tray icon: turns one picture into the connected, disconnected and receiving icons.
 
-The results are kept in the config folder, so the original can be moved or deleted.
+Everything, with a copy of the original, is kept in the config folder. Updating and uninstalling
+leave it alone.
 """
 import hashlib
 import os
@@ -72,6 +73,7 @@ def choose(path):
     os.makedirs(folder, exist_ok=True)
     for state, picture in zip(STATES, (on, off, busy)):
         picture.savev(os.path.join(folder, f"{name}-{state}.png"), "png", [], [])
+    shutil.copyfile(path, os.path.join(folder, "original" + os.path.splitext(path)[1].lower()))
     core.save_setting("tray", "icon", name)
     _tidy(keep=name)
 

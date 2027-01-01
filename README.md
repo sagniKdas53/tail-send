@@ -33,7 +33,8 @@ The tray icon starts when you log in. Its menu has:
 - connecting and disconnecting Tailscale
 - an optional notification when a device comes online or goes offline
 - **Change icon…**, to use a picture of your own. It's faded while disconnected and gets a green
-  badge while receiving
+  badge while receiving. The picture is copied to `~/.config/tail-send`, so it survives updates
+  and reinstalls
 
 Received files go to Downloads and never replace an existing file. To use another folder, put
 this in `~/.config/tail-send/config.ini`:
