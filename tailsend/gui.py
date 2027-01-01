@@ -10,7 +10,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
-from . import core  # noqa: E402
+from . import core, history, icons  # noqa: E402
 
 REFRESH_SECONDS = 5
 TOGETHER = 2  # seconds between launches that count as one selection
@@ -32,10 +32,13 @@ def local_path(argument):
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app, paths):
         super().__init__(application=app, title="Tail Send", default_width=440, default_height=480)
-        self.set_icon_name("document-send")
+        icons.set_window_icon(self)
         self.paths = []
         self.devices = []
         self.transfer = None
+        self.transfer_to = ""
+        self.ident = ""
+        self.told = 0  # when the tray last heard about our progress
         self.refreshing = False
         self.wanted = core.load_config()["send"]["last_device"]
         self._build()
@@ -230,10 +233,21 @@ class Window(Gtk.ApplicationWindow):
         if not row or not self.paths or self.transfer:
             return
         self._say("")
+        self.told, self.transfer_to = 0, row.device.name
+        self.ident = f"{os.getpid()}-{time.time_ns()}"
         self.transfer = core.Transfer(list(self.paths), row.device,
-                                      lambda *a: GLib.idle_add(self._on_progress, *a))
+                                      self._report)
         self._busy(True)
         threading.Thread(target=self._work, args=(self.transfer,), daemon=True).start()
+
+    def _report(self, index, total, label, fraction):
+        """Called on the worker thread, up to four times a second."""
+        now = time.monotonic()
+        if now - self.told >= 1:
+            self.told = now
+            percent = None if fraction is None else int((index + fraction) / total * 100)
+            history.set_sending(self.ident, self.transfer_to, percent)
+        GLib.idle_add(self._on_progress, index, total, label, fraction)
 
     def _work(self, transfer):
         try:
@@ -243,6 +257,8 @@ class Window(Gtk.ApplicationWindow):
             result = "Cancelled."
         except (core.TailscaleError, OSError) as err:
             result = f"Not sent. {err}"
+        finally:
+            history.clear_sending(self.ident)
         GLib.idle_add(self._finished, transfer, result)
 
     def _busy(self, busy):

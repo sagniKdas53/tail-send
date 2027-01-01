@@ -50,7 +50,7 @@ say "Copying the program"
 mkdir -p "$APP/tailsend" "$APP/icons" "$BIN" "$CONFIG/tail-send"
 install -m 755 "$HERE/tail-send" "$HERE/tail-receive" "$HERE/tail-send-tray" "$APP/"
 install -m 644 "$HERE"/tailsend/*.py "$APP/tailsend/"
-install -m 644 "$HERE"/icons/*.svg "$APP/icons/"
+(cd "$APP" && /usr/bin/python3 -m tailsend.icons "$APP/icons")
 install -m 755 "$HERE/uninstall.sh" "$APP/"
 ln -sf "$APP/tail-send" "$BIN/tail-send"
 
@@ -65,7 +65,7 @@ if [[ $HEADLESS == no ]]; then
 Type=Application
 Version=1.0
 Name=Tail Send
-Icon=document-send
+Icon=$APP/icons/tail-send-on.svg
 Exec="$APP/tail-send" %F
 EOF
 
@@ -88,7 +88,7 @@ X-KDE-Priority=TopLevel
 
 [Desktop Action tailSend]
 Name=Tail Send
-Icon=document-send
+Icon=$APP/icons/tail-send-on.svg
 Exec="$APP/tail-send" %F
 EOF
   chmod +x "$MENUS/tail-send.desktop"   # KDE ignores user menus that aren't executable

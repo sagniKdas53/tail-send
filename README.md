@@ -32,9 +32,21 @@ The tray icon starts when you log in. Its menu has:
 - the files you received last, and a percentage while one is arriving
 - connecting and disconnecting Tailscale
 - an optional notification when a device comes online or goes offline
-- **Change icon…**, to use a picture of your own. It's faded while disconnected and gets a green
-  badge while receiving. The picture is copied to `~/.config/tail-send`, so it survives updates
-  and reinstalls
+- **Change icon…**, to use a picture of your own. It's copied to `~/.config/tail-send`, so it
+  survives updates and reinstalls
+
+![connected](icons/tail-send-on.svg) ![disconnected](icons/tail-send-off.svg)
+![ping](icons/tail-send-ping.svg) ![receiving](icons/tail-send-receive.svg)
+![sending](icons/tail-send-send.svg)
+
+The icon is a blue comet. It turns grey while Tailscale is disconnected, and pulses:
+
+- **purple** during a ping, or when Tailscale connects or disconnects
+- **green** while a file is being received
+- **yellow** while a file is being sent
+
+The colours are in `tailsend/icons.py`, which draws every step during installation. The files in
+`icons/` are only previews.
 
 Received files go to Downloads and never replace an existing file. To use another folder, put
 this in `~/.config/tail-send/config.ini`:

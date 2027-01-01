@@ -15,7 +15,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from tailsend import core, history, progress, receive  # noqa: E402
+from tailsend import core, history, icons, progress, receive  # noqa: E402
 
 
 def write(path, data=b"hello"):
@@ -210,6 +210,36 @@ class TailnetStatus(Base):
         self.assertEqual(core.load_config()["send"]["last_device"], "tab")
 
 
+class Comet(Base):
+    def test_every_frame_exists_and_pulses_return_to_blue(self):
+        icons.write_all(self.p("icons"))
+        for colour in icons.PULSES:
+            frames = icons.pulse(colour)
+            self.assertEqual(frames[-1], "tail-send-on")
+            for name in frames:
+                self.assertTrue(os.path.exists(self.p("icons", name + ".svg")), name)
+        self.assertTrue(os.path.exists(self.p("icons/tail-send-off.svg")))
+
+    def test_colours_start_and_end_exactly(self):
+        for colour in icons.PULSES:
+            self.assertEqual(icons.draw(colour, 0), icons.draw("on"))
+            for stop in icons.COLOURS[colour]:
+                self.assertIn(stop, icons.draw(colour))
+
+
+class SendingStatus(Base):
+    def test_two_windows_and_a_crash(self):
+        history.set_sending("1", "tab", 40)
+        history.set_sending("2", "pi5", None)
+        self.assertEqual([(s["device"], s["percent"]) for s in history.read_sending()],
+                         [("tab", 40), ("pi5", None)])
+        history.clear_sending("1")
+        with mock.patch.object(history, "STALE", -1):
+            self.assertEqual(history.read_sending(), [])
+        history.clear_sending("1")  # twice is fine
+        self.assertEqual(len(history.read_sending()), 1)
+
+
 class OwnIcon(Base):
     def setUp(self):
         super().setUp()
@@ -227,11 +257,24 @@ class OwnIcon(Base):
         self.assertIsNone(self.iconset.chosen())
         self.iconset.choose(self.picture("a.svg", "red"))
         first, name = self.iconset.chosen()
-        self.assertEqual(sorted(os.listdir(first)), [f"{name}-{s}.png" for s in ("busy", "off", "on")] + ["original.svg"])
+        self.assertEqual(sorted(os.listdir(first)), [f"{name}-{s}.png" for s in
+                                                    ("off", "on", "ping", "receive", "send")] + ["original.svg"])
         self.iconset.choose(self.picture("b.svg", "blue"))
         self.assertNotEqual(self.iconset.chosen()[0], first)
         self.assertFalse(os.path.exists(first))
         self.iconset.reset()
+        self.assertIsNone(self.iconset.chosen())
+
+    def test_icon_made_by_an_older_version_is_completed(self):
+        self.iconset.choose(self.picture("a.svg", "red"))
+        folder, name = self.iconset.chosen()
+        os.unlink(os.path.join(folder, f"{name}-send.png"))
+        self.assertEqual(self.iconset.chosen(), (folder, name))
+        self.assertTrue(os.path.exists(os.path.join(folder, f"{name}-send.png")))
+
+    def test_the_comet_picked_by_hand_becomes_the_built_in_one(self):
+        comet = write(self.p("src/comet.svg"), icons.draw("on").encode())
+        self.iconset.choose(comet)
         self.assertIsNone(self.iconset.chosen())
 
     def test_not_a_picture_keeps_the_old_icon(self):

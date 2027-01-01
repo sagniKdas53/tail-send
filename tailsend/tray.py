@@ -15,13 +15,13 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
-from . import core, history, iconset  # noqa: E402
+from . import core, history, icons, iconset  # noqa: E402
 from .notify import Notifier  # noqa: E402
 
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-ICONS = os.path.join(HERE, "icons")
 POLL_SECONDS = 10
 SHOW_RECEIVED = 8
+FRAME_MS = 100
 
 
 def find_indicator():
@@ -39,9 +39,9 @@ class Icon:
 
     def __init__(self):
         self.name = None
-        own = iconset.chosen()
-        self.folder, self.base = own or (ICONS, "tail-send")
-        self.extension = ".png" if own else ".svg"
+        self.own = iconset.chosen()
+        self.folder, self.base = self.own or (icons.folder(), "tail-send")
+        self.extension = ".png" if self.own else ".svg"
         library = find_indicator()
         self.indicator = self.status = None
         if library:
@@ -66,8 +66,16 @@ class Icon:
         if self.indicator:
             self.indicator.set_menu(menu)
 
-    def set_icon(self, state, text):
-        name = f"{self.base}-{state}"
+    def still(self, state):
+        return f"{self.base}-{state}"
+
+    def pulse(self, state):
+        """One pulse, as the names of its frames. It ends on the resting icon."""
+        if self.own:
+            return [self.still(state)] * 8 + [self.still("on")] * 8
+        return icons.pulse(state)
+
+    def set_icon(self, name, text):
         if (name, text) == self.name:
             return
         self.name = (name, text)
@@ -76,6 +84,67 @@ class Icon:
         else:
             self.status.set_from_file(os.path.join(self.folder, name + self.extension))
             self.status.set_tooltip_text(text)
+
+
+class Pulse:
+    """Shows what is going on. A pulse always finishes, so even a quick ping can be seen."""
+
+    TEXT = {"on": "Tailscale is connected", "off": "Tailscale is not connected",
+            "ping": "Working…", "receive": "Receiving a file", "send": "Sending a file"}
+
+    def __init__(self, icon):
+        self.icon = icon
+        self.resting = "off"
+        self.moving = []    # "receive" and "send", or both, which then take turns
+        self.jobs = 0       # pings and switches that are still running
+        self.once = []      # things too short to be seen otherwise, one pulse each
+        self.frames = []
+        self.timer = None
+
+    def rest(self, connected, moving):
+        self.resting, self.moving = "on" if connected else "off", moving
+        self.wake()
+
+    def begin(self):
+        self.jobs += 1
+        self.blink("ping")
+
+    def end(self):
+        self.jobs -= 1
+
+    def blink(self, state):
+        if state not in self.once:
+            self.once.append(state)
+        self.wake()
+
+    def _next(self):
+        """What to pulse now, or nothing."""
+        if self.once:
+            return [self.once.pop(0)]
+        return ["ping"] if self.jobs else self.moving
+
+    def wake(self):
+        if self.timer:
+            return
+        states = self._next()
+        if not states:
+            self.icon.set_icon(self.icon.still(self.resting), self.TEXT[self.resting])
+        elif not Gtk.Settings.get_default().get_property("gtk-enable-animations"):
+            # Hold the colour instead of pulsing. Look again in a while, for when it's over.
+            self.icon.set_icon(self.icon.pulse(states[0])[icons.STEPS - 1], self.TEXT[states[0]])
+            self.timer = GLib.timeout_add(1000, self._again)
+        else:
+            self.frames = [(name, self.TEXT[state]) for state in states for name in self.icon.pulse(state)]
+            self.timer = GLib.timeout_add(FRAME_MS, self._tick)
+
+    def _tick(self):
+        self.icon.set_icon(*self.frames.pop(0))
+        return True if self.frames else self._again()
+
+    def _again(self):
+        self.timer = None
+        self.wake()
+        return False
 
 
 def item(label, action=None, *args):
@@ -91,6 +160,7 @@ class Tray:
     def __init__(self, app):
         self.app = app
         self.icon = Icon()
+        self.pulse = Pulse(self.icon)
         self.notifier = Notifier()
         self.workers = ThreadPoolExecutor(max_workers=8)
         self.net = None
@@ -106,7 +176,9 @@ class Tray:
         folder = os.path.dirname(history.path())
         os.makedirs(folder, mode=0o700, exist_ok=True)
         self.monitor = Gio.File.new_for_path(folder).monitor_directory(Gio.FileMonitorFlags.WATCH_MOVES, None)
-        self.monitor.connect("changed", lambda *_: self.refresh())
+        self.seen = set()
+        self.newest = self._newest(history.read())
+        self.monitor.connect("changed", self._changed)
 
     # ------------------------------------------------------------ state
 
@@ -132,6 +204,7 @@ class Tray:
                 names = [m.name for m in net.machines
                          if m.ip in was and was[m.ip] != m.online and m.online == (name == "online")]
                 if names:
+                    self.pulse.blink("ping")
                     self.say(f"{', '.join(names)} {text if len(names) == 1 else text.replace('is', 'are', 1)}")
         self.refresh()
 
@@ -139,34 +212,56 @@ class Tray:
     def watching():
         return core.load_config().getboolean("tray", "watch_devices", fallback=False)
 
+    @staticmethod
+    def _newest(state):
+        return state["received"][0]["time"] if state["received"] else 0
+
+    def _changed(self, _monitor, *files_and_event):
+        """A small file can come and go before we look, so make sure that it gets one pulse."""
+        for file in files_and_event[:2]:
+            name = file.get_basename() if file else ""
+            if name.startswith("sending-") and name.endswith(".json") and name not in self.seen:
+                self.seen.add(name)
+                self.pulse.blink("send")
+        newest = self._newest(history.read())
+        if newest > self.newest:
+            self.newest = newest
+            self.pulse.blink("receive")
+        self.refresh()
+
     def refresh(self):
         """Update the menu. It's only rebuilt when its entries change, since that can close it."""
         state = history.read()
         incoming = state["incoming"]
         net = self.net
-        if incoming:
-            self.icon.set_icon("busy", "Receiving a file")
-        elif net and net.running:
-            self.icon.set_icon("on", "Tailscale is connected")
-        else:
-            self.icon.set_icon("off", "Tailscale is not connected")
+        sending = history.read_sending()
+        moving = [name for name, active in (("receive", incoming), ("send", sending)) if active]
+        self.pulse.rest(bool(net and net.running), moving)
         shape = (self.error, net and (net.state, net.me.ip, [
             (m.name, m.ip, m.online, m.can_receive, None if m.online else core.ago(m.last_seen))
-            for m in net.machines]), [f["path"] for f in state["received"]], bool(incoming))
+            for m in net.machines]), [f["path"] for f in state["received"]], bool(incoming), len(sending))
         if shape != self.shape:
             self.shape = shape
-            self.rebuild(state)
-        elif incoming:
+            self.rebuild(state, sending)
+            return
+        if incoming:
             self.incoming_item.set_label(self._incoming_text(incoming))
+        for line, one in zip(self.sending_items, sending):
+            line.set_label(self._sending_text(one))
 
     @staticmethod
     def _incoming_text(incoming):
         percent = incoming["percent"]
         return f"Receiving {incoming['name']}" + (f", {percent}%" if percent is not None else "…")
 
+    @staticmethod
+    def _sending_text(sending):
+        percent = sending["percent"]
+        return f"Sending to {sending['device']}" + (f", {percent}%" if percent is not None else "…")
+
     # ------------------------------------------------------------ menu
 
-    def rebuild(self, state=None):
+    def rebuild(self, state=None, sending=()):
         state = state or history.read()
         menu = Gtk.Menu()
         self.ping_items = {}
@@ -185,6 +280,9 @@ class Tray:
         if state["incoming"]:
             self.incoming_item.set_label(self._incoming_text(state["incoming"]))
             menu.append(self.incoming_item)
+        self.sending_items = [item(self._sending_text(one)) for one in sending]
+        for line in self.sending_items:
+            menu.append(line)
         menu.append(Gtk.SeparatorMenuItem())
 
         if net and net.running:
@@ -259,15 +357,18 @@ class Tray:
         clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         clipboard.set_text(text, -1)
         clipboard.store()
+        self.pulse.blink("ping")
         self.say(f"Copied {text}", icon="edit-copy")
 
     def ping(self, machines):
         def work():
             answers = list(self.workers.map(lambda m: core.ping(m.ip) or "no answer", machines))
             GLib.idle_add(self._pinged, machines, answers)
+        self.pulse.begin()
         threading.Thread(target=work, daemon=True).start()
 
     def _pinged(self, machines, answers):
+        self.pulse.end()
         for machine, answer in zip(machines, answers):
             self.pings[machine.ip] = answer
             if machine.ip in self.ping_items:
@@ -294,7 +395,9 @@ class Tray:
                 core.run([direction], timeout=30)
             except core.TailscaleError as err:
                 GLib.idle_add(self.say, "That didn't work", str(err), "dialog-error")
+            GLib.idle_add(self.pulse.end)
             GLib.idle_add(self.poll)
+        self.pulse.begin()
         threading.Thread(target=work, daemon=True).start()
 
     def change_icon(self):
