@@ -3,6 +3,7 @@
 
 FAKE_TS points at a folder: inbox/ holds arriving files, sent/ what was sent.
 """
+import json
 import os
 import re
 import shutil
@@ -30,9 +31,30 @@ if os.path.exists(os.path.join(ROOT, "denied")) and args[:1] == ["file"] and "--
 if args[:3] == ["file", "cp", "--targets"]:
     print("100.64.0.2\ttab\n100.64.0.3\tpi5\n100.64.0.4\told-phone\toffline; last seen 72h0m0s ago")
 elif args[:2] == ["status", "--json"]:
-    print('{"Self":{"UserID":42},"User":{"42":{"LoginName":"me@example.com"}},"Peer":{'
-          '"a":{"TailscaleIPs":["100.64.0.2"],"OS":"android"},"b":{"TailscaleIPs":["100.64.0.3"],"OS":"linux"},'
-          '"c":{"TailscaleIPs":["100.64.0.4"],"OS":"iOS"}}}')
+    def peer(name, ip, system, online=True, **more):
+        return {"DNSName": f"{name}.tail1234.ts.net.", "HostName": name, "TailscaleIPs": [ip, "fd7a::1"],
+                "OS": system, "Online": online, **more}
+    peers = [peer("tab", "100.64.0.2", "android", not os.path.exists(os.path.join(ROOT, "tab-off"))),
+             peer("pi5", "100.64.0.3", "linux", TaildropTarget=1),
+             peer("old-phone", "100.64.0.4", "iOS", False, LastSeen="2026-12-20T08:00:00.1Z"),
+             peer("tagged", "100.64.0.5", "linux", Tags=["tag:server"], TaildropTarget=9),
+             peer("se-got-wg-001", "100.64.0.6", "", Tags=["tag:mullvad-exit-node"])]
+    print(json.dumps({"BackendState": "Stopped" if os.path.exists(os.path.join(ROOT, "down")) else "Running",
+                      "Self": {**peer("laptop", "100.64.0.1", "linux"), "UserID": 42},
+                      "User": {"42": {"LoginName": "me@example.com"}}, "Peer": dict(enumerate(peers))}))
+elif args[:1] == ["ping"]:
+    ip = args[-1]
+    if ip == "100.64.0.2":
+        print("pong from tab (100.64.0.2) via DERP(blr) in 85ms\npong from tab (100.64.0.2) via DERP(blr) in 61ms")
+        fail("direct connection not established")
+    if ip == "100.64.0.5":
+        fail(f'ping "{ip}" timed out\nno reply')
+    print(f"pong from pi5 ({ip}) via DERP(blr) in 90ms\npong from pi5 ({ip}) via 192.168.1.5:41641 in 4ms")
+elif args == ["down"]:
+    with open(os.path.join(ROOT, "down"), "w", encoding="utf-8"):
+        pass
+elif args == ["up"]:
+    os.unlink(os.path.join(ROOT, "down"))
 elif args[:1] == ["status"]:
     print("fine")
 elif args[:2] == ["file", "cp"]:

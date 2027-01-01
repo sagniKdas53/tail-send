@@ -1,8 +1,8 @@
 # Tail Send
 
 Send files with Tailscale's Taildrop from your Linux file manager, and have incoming files
-appear in Downloads by themselves. No `sudo` each time, and nothing running while no file is
-on its way.
+appear in Downloads by themselves. No `sudo` each time. A tray icon shows your devices and what
+has arrived.
 
 ## Install
 
@@ -10,9 +10,10 @@ Needs Tailscale, systemd and, for the window, `python3-gi` with GTK 3 (`gir1.2-g
 
     ./install.sh                  # desktop
     ./install.sh --headless       # only receive, for a server
+    ./install.sh --no-tray        # no tray icon
     ./install.sh --no-open-with   # leave "Open With" alone
 
-Run it as yourself. It asks for sudo once. Then restart the file managers:
+Run it as yourself. It asks for sudo once. Run it again to update. Then restart the file managers:
 `thunar -q; killall dolphin`. Remove everything with `./uninstall.sh`.
 
 ## Use
@@ -23,6 +24,14 @@ Run it as yourself. It asks for sudo once. Then restart the file managers:
 
 Pick a device and press Send. Folders are sent as a zip. Taildrop refuses names with
 `: * " < > | \`, so those characters become `-`.
+
+The tray icon starts when you log in. Its menu has:
+
+- your devices with their addresses. Each can be copied, pinged or sent files
+- **Ping all**, which shows how long each device took and if it's a direct connection
+- the files you received last, and a percentage while one is arriving
+- connecting and disconnecting Tailscale
+- an optional notification when a device comes online or goes offline
 
 Received files go to Downloads and never replace an existing file. To use another folder, put
 this in `~/.config/tail-send/config.ini`:
@@ -35,7 +44,10 @@ this in `~/.config/tail-send/config.ini`:
 `tailscaled` already accepts files and keeps them in an inbox only root can read.
 `tail-receive.path` has systemd watch that folder. When a file starts to arrive, systemd starts
 `tail-receive`, which waits until it's complete, moves it to Downloads, shows a notification
-and exits soon after.
+and exits soon after. The tray icon only displays this, so files also arrive without it.
+
+The percentage comes from `tailscaled`'s local socket, an interface that Tailscale may change. If
+it does, files still arrive, without the percentage.
 
 ## What the installer changes
 

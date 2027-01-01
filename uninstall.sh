@@ -7,6 +7,7 @@ UNITS="${TAIL_SEND_UNIT_DIR:-/etc/systemd/system}"
 APP="$DATA/tail-send"
 
 [[ $EUID -ne 0 || -n ${TAIL_SEND_TEST:-} ]] || { echo "Run this as your own user, not with sudo." >&2; exit 1; }
+pkill -u "$(id -u)" -f "$APP/tail-send-tray" 2>/dev/null
 sudo systemctl disable --now tail-receive.path 2>/dev/null
 sudo systemctl stop tail-receive.service 2>/dev/null
 sudo rm -f "$UNITS/tail-receive.path" "$UNITS/tail-receive.service"
@@ -17,7 +18,9 @@ fi
 if [[ -f "$DATA/applications/tail-send.desktop" ]]; then
   (cd "$APP" && /usr/bin/python3 -m tailsend.openwith remove)
 fi
+rm -f "$CONFIG/autostart/tail-send-tray.desktop" "$DATA/applications/tail-send-tray.desktop"
 rm -f "$DATA/Thunar/sendto/tail-send.desktop" "$DATA/kio/servicemenus/tail-send.desktop" \
       "$DATA/kservices5/ServiceMenus/tail-send.desktop" "$HOME/.local/bin/tail-send"
-rm -rf "$APP" "$CONFIG/tail-send" "${XDG_CACHE_HOME:-$HOME/.cache}/tail-send"
+rm -rf "$APP" "$CONFIG/tail-send" "${XDG_CACHE_HOME:-$HOME/.cache}/tail-send" \
+       "${XDG_STATE_HOME:-$HOME/.local/state}/tail-send"
 echo "Tail Send is removed."

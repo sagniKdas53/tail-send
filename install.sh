@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Installs Tail Send for the current user. Run it as yourself, it asks for sudo once.
 #   --headless      only receive files (servers, no desktop needed)
+#   --no-tray       skip the tray icon
 #   --no-open-with  skip the "Open With" entry; Send To and Dolphin still work
 set -euo pipefail
 
-HEADLESS=no; OPEN_WITH=()
+HEADLESS=no; TRAY=yes; OPEN_WITH=()
 for arg in "$@"; do
   case "$arg" in
     --headless) HEADLESS=yes ;;
+    --no-tray) TRAY=no ;;
     --no-open-with) OPEN_WITH=(--no-open-with) ;;
-    *) sed -n '2,4p' "$0" | sed 's/^# //'; exit 2 ;;
+    *) sed -n '2,5p' "$0" | sed 's/^# //'; exit 2 ;;
   esac
 done
 
@@ -45,9 +47,10 @@ print("/var/lib/tailscale/files/%s-uid-%d" % (login.replace("@", "-"), uid))')" 
 
 # ---- program files
 say "Copying the program"
-mkdir -p "$APP/tailsend" "$BIN" "$CONFIG/tail-send"
-install -m 755 "$HERE/tail-send" "$HERE/tail-receive" "$APP/"
+mkdir -p "$APP/tailsend" "$APP/icons" "$BIN" "$CONFIG/tail-send"
+install -m 755 "$HERE/tail-send" "$HERE/tail-receive" "$HERE/tail-send-tray" "$APP/"
 install -m 644 "$HERE"/tailsend/*.py "$APP/tailsend/"
+install -m 644 "$HERE"/icons/*.svg "$APP/icons/"
 install -m 755 "$HERE/uninstall.sh" "$APP/"
 ln -sf "$APP/tail-send" "$BIN/tail-send"
 
@@ -91,6 +94,25 @@ EOF
   chmod +x "$MENUS/tail-send.desktop"   # KDE ignores user menus that aren't executable
 fi
 
+# ---- tray icon, also in the applications menu so that it can be started again after Quit
+pkill -u "$(id -u)" -f "$APP/tail-send-tray" 2>/dev/null || true
+if [[ $HEADLESS == no && $TRAY == yes ]]; then
+  mkdir -p "$CONFIG/autostart" "$DATA/applications"
+  cat > "$DATA/applications/tail-send-tray.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Tail Send Tray
+Comment=Your Tailscale devices and received files, in the panel
+Exec="$APP/tail-send-tray"
+Icon=$APP/icons/tail-send-on.svg
+Terminal=false
+Categories=Network;
+EOF
+  cp "$DATA/applications/tail-send-tray.desktop" "$CONFIG/autostart/"
+else
+  rm -f "$CONFIG/autostart/tail-send-tray.desktop" "$DATA/applications/tail-send-tray.desktop"
+fi
+
 # ---- the part that needs root
 say "Setting up receiving (this needs sudo)"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
@@ -127,6 +149,10 @@ sudo install -m 644 "$TMP/tail-receive.path" "$TMP/tail-receive.service" "$UNITS
 sudo systemctl daemon-reload
 sudo systemctl enable tail-receive.path
 sudo systemctl restart tail-receive.path
+
+if [[ $HEADLESS == no && $TRAY == yes && -n ${DISPLAY:-} ]]; then
+  setsid "$APP/tail-send-tray" >/dev/null 2>&1 < /dev/null &
+fi
 
 say "Done."
 if [[ $HEADLESS == no ]]; then

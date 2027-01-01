@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import zipfile
 from dataclasses import dataclass
+from datetime import datetime, timezone
 
 APP = "tail-send"
 # Taildrop refuses these in a file name, on every platform.
@@ -46,16 +47,22 @@ def load_config():
     return parser
 
 
-def remember_device(name):
+def save_setting(section, key, value):
     parser = load_config()
-    parser["send"]["last_device"] = name
+    if not parser.has_section(section):
+        parser.add_section(section)
+    parser[section][key] = value
     path = config_path()
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as handle:
             parser.write(handle)
     except OSError as err:
-        print(f"could not remember the device: {err}")
+        print(f"could not save a setting: {err}")
+
+
+def remember_device(name):
+    save_setting("send", "last_device", name)
 
 
 def download_dir():
@@ -138,6 +145,94 @@ def list_devices():
     for device in devices:
         device.os = (by_ip.get(device.ip, {}).get("OS") or "").lower()
     return sorted(devices, key=lambda d: (not d.online, d.name.lower()))
+
+
+# ---------------------------------------------------------------- the tailnet
+
+@dataclass
+class Machine:
+    name: str
+    ip: str
+    dns: str
+    online: bool
+    os: str = ""
+    last_seen: str = ""
+    can_receive: bool = True
+
+
+@dataclass
+class Tailnet:
+    state: str  # Running, Stopped, NeedsLogin, ...
+    me: Machine
+    machines: list
+
+    @property
+    def running(self):
+        return self.state == "Running"
+
+
+def _machine(peer):
+    dns = (peer.get("DNSName") or "").rstrip(".")
+    ips = peer.get("TailscaleIPs") or [""]
+    return Machine(dns.split(".")[0] or peer.get("HostName") or ips[0], ips[0], dns,
+                   bool(peer.get("Online")), (peer.get("OS") or "").lower(), peer.get("LastSeen") or "",
+                   # 0 unknown, 1 available, 5 only offline right now. The rest are reasons why not.
+                   peer.get("TaildropTarget", 0) in (0, 1, 5))
+
+
+def parse_status(text):
+    data = json.loads(text)
+    machines = [_machine(peer) for peer in (data.get("Peer") or {}).values()
+                if not peer.get("ShareeNode") and "tag:mullvad-exit-node" not in (peer.get("Tags") or [])]
+    return Tailnet(data.get("BackendState") or "", _machine(data.get("Self") or {}),
+                   sorted(machines, key=lambda m: m.name.lower()))
+
+
+def tailnet():
+    try:
+        return parse_status(run(["status", "--json"]))
+    except (ValueError, AttributeError) as err:
+        raise TailscaleError("Tailscale gave an answer that Tail Send doesn't understand.") from err
+
+
+def ago(stamp, now=None):
+    """"3 days ago" for a time like 2027-01-01T08:00:00.123Z, or nothing if it isn't known."""
+    try:
+        then = datetime.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return ""
+    if then.year < 2000:
+        return ""
+    seconds = ((now or datetime.now(timezone.utc)) - then).total_seconds()
+    for size, unit in ((86400, "day"), (3600, "hour"), (60, "minute")):
+        if seconds >= size:
+            count = int(seconds // size)
+            return f"{count} {unit}{'s' if count > 1 else ''} ago"
+    return "just now"
+
+
+_PONG = re.compile(r"^pong from .* via (?P<via>\S+) in (?P<time>\S+)$", re.M)
+
+
+def parse_ping(text):
+    """The last pong, as "12ms, direct" or "85ms, relayed through blr". None without one."""
+    pongs = list(_PONG.finditer(text))
+    if not pongs:
+        return None
+    via, took = pongs[-1]["via"], pongs[-1]["time"]
+    if via.startswith("DERP("):
+        return f"{took}, relayed through {via[5:-1]}"
+    return f"{took}, relayed by a device" if via.startswith("peer-relay(") else f"{took}, direct"
+
+
+def ping(ip):
+    """None means no answer. The exit code says "not direct", which isn't a failure here."""
+    try:
+        done = subprocess.run([tailscale_bin(), "ping", "-c", "4", "--timeout", "3s", ip],
+                              capture_output=True, text=True, errors="replace", timeout=20)
+    except subprocess.TimeoutExpired:
+        return None
+    return parse_ping(done.stdout)
 
 
 # ---------------------------------------------------------------- sending

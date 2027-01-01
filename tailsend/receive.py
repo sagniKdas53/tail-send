@@ -12,7 +12,9 @@ import subprocess
 import sys
 import time
 
-from . import core
+from . import core, history
+from .notify import Notifier
+from .progress import IncomingWatcher
 
 WROTE = re.compile(r"^wrote .* as (?P<path>/.*) \((?P<size>\d+) bytes\)$")
 SLOW_AFTER = 3          # seconds before saying that a file is on its way
@@ -21,110 +23,15 @@ LINGER = 10             # keep collecting this long after the last file
 MAX_LINGER = 60         # ... or this long while the notification is still on screen
 RETRY = 30
 
-try:
-    import gi
-    gi.require_version("Gio", "2.0")
-    from gi.repository import Gio, GLib
-except (ImportError, ValueError):
-    Gio = GLib = None  # a headless machine: files still arrive, just silently
-
-
-class Notifier:
-    """One desktop notification that is updated in place, with buttons."""
-
-    def __init__(self):
-        self.ident = 0
-        self.files = []
-        self.bus = None
-        if Gio is None:
-            return
-        try:
-            self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
-            self.bus.signal_subscribe(
-                "org.freedesktop.Notifications", "org.freedesktop.Notifications", None,
-                "/org/freedesktop/Notifications", None, Gio.DBusSignalFlags.NONE, self._signal)
-        except GLib.Error as err:
-            print(f"no desktop session, so no notifications: {err.message}")
-            self.bus = None
-
-    def _call(self, dest, path, iface, method, args):
-        return self.bus.call_sync(dest, path, iface, method, args, None,
-                                  Gio.DBusCallFlags.NONE, 5000, None)
-
-    def show(self, title, body="", files=(), icon="folder-download"):
-        print(f"{title} {body}".strip())
-        self.files = list(files)
-        if not self.bus:
-            return
-        actions = []
-        if self.files:
-            # XFCE draws "default" as a button; GNOME and KDE use it for a click on the body.
-            actions = ["default", "Show in folder"]
-            if len(self.files) == 1:
-                actions += ["open", "Open"]
-        body = GLib.markup_escape_text(body)
-        try:
-            reply = self._call("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
-                               "org.freedesktop.Notifications", "Notify",
-                               GLib.Variant("(susssasa{sv}i)", ("Tail Send", self.ident, icon, title,
-                                                                body, actions, {}, -1)))
-            self.ident = reply.unpack()[0]
-        except GLib.Error as err:
-            print(f"notification failed: {err.message}")
-
-    def close(self):
-        if self.bus and self.ident:
-            try:
-                self._call("org.freedesktop.Notifications", "/org/freedesktop/Notifications",
-                           "org.freedesktop.Notifications", "CloseNotification",
-                           GLib.Variant("(u)", (self.ident,)))
-            except GLib.Error:
-                pass
-            self.ident = 0
-
-    def _signal(self, _bus, _sender, _path, _iface, name, args):
-        ident, value = args.unpack()[:2] if args.n_children() >= 2 else (0, None)
-        if ident != self.ident:
-            return
-        if name == "NotificationClosed":
-            self.ident = 0
-        elif name == "ActionInvoked":
-            self._open(value)
-
-    def _open(self, action):
-        if not self.files:
-            return
-        if action == "open":
-            self._launch(self.files[0])
-            return
-        try:
-            uris = [GLib.filename_to_uri(path, None) for path in self.files]
-            self._call("org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
-                       "org.freedesktop.FileManager1", "ShowItems", GLib.Variant("(ass)", (uris, "")))
-        except GLib.Error:
-            self._launch(os.path.dirname(self.files[0]))
-
-    @staticmethod
-    def _launch(path):
-        # Started through the user's own systemd so that it has a display and outlives us.
-        subprocess.run(["systemd-run", "--user", "--quiet", "--collect", "xdg-open", path], check=False)
-
-    def pause(self, seconds):
-        """Sleep, but keep reacting to clicks."""
-        end = time.monotonic() + seconds
-        while (left := end - time.monotonic()) > 0:
-            if self.bus:
-                while GLib.MainContext.default().iteration(False):
-                    pass
-            time.sleep(min(left, 0.1))
-
 
 class Receiver:
     def __init__(self, folder=None):
         self.folder = folder or core.download_dir()
         self.staging = os.path.join(self.folder, ".tail-send-incoming")
         self.notifier = Notifier()
+        self.watcher = IncomingWatcher()
         self.received = []
+        self.shown = None  # the last progress shown, as (time, name, percent)
 
     def prepare(self):
         os.makedirs(self.staging, mode=0o700, exist_ok=True)
@@ -155,16 +62,14 @@ class Receiver:
         with open(log_path, "w+", encoding="utf-8", errors="replace") as log:
             proc = subprocess.Popen([*cmd, self.staging], stdin=subprocess.DEVNULL,
                                     stdout=log, stderr=subprocess.STDOUT)
-            started, announced = time.monotonic(), False
+            started = time.monotonic()
             while proc.poll() is None:
                 self.notifier.pause(0.1 if time.monotonic() - started < 1 else 0.5)
                 waited = time.monotonic() - started
-                if wait and not announced and waited > SLOW_AFTER:
-                    announced = True
-                    self.notifier.show("Receiving a file…", "It will appear in " +
-                                       os.path.basename(self.folder) + " when it's complete.")
+                if wait and waited > SLOW_AFTER:
+                    self._show_progress()
                 # Only stop while nothing is being copied out of the inbox.
-                if wait and waited > GIVE_UP_AFTER and not self._staged():
+                if wait and waited > GIVE_UP_AFTER and not self._staged() and not self.watcher.files:
                     proc.terminate()
                     proc.wait()
                     self.notifier.close()
@@ -179,6 +84,31 @@ class Receiver:
             line for line in output.replace("waiting for file...", "").splitlines()
             if not line.startswith(("wrote ", "moved "))))
 
+    def _show_progress(self):
+        """Say what is arriving. Without details from Tailscale, just say that something is."""
+        current = self.watcher.files[0] if self.watcher.files else None
+        percent = current.percent if current else None
+        before = self.shown
+        now = time.monotonic()
+        if before and now - before[0] < 2:
+            return
+        name = current.name if current else None
+        self.shown = (now, name, percent)
+        history.set_incoming(name or "a file", percent)
+        if before and (self.notifier.dismissed or before[1:] == (name, percent)):
+            return
+        folder = os.path.basename(self.folder)
+        if not current:
+            self.notifier.show("Receiving a file…", f"It will appear in {folder} when it's complete.")
+            return
+        body = core.human_size(current.received)
+        if current.size > 0:
+            body += f" of {core.human_size(current.size)}"
+        if len(self.watcher.files) > 1:
+            body += f", and {len(self.watcher.files) - 1} more arriving"
+        title = f"Receiving {name}" + (f", {percent}%" if percent is not None else "")
+        self.notifier.show(title, body, passing=True)
+
     def _deliver(self, output, clean_exit):
         """Move finished files out of staging.
 
@@ -191,14 +121,16 @@ class Receiver:
             match = WROTE.match(line[line.find("wrote "):] if "wrote " in line else line)
             if match:
                 written[match["path"]] = int(match["size"])
-        new = 0
+        new = []
         for path in self._staged():
             if clean_exit or written.get(path) == os.path.getsize(path):
-                self.received.append(core.deliver(path, self.folder))
-                new += 1
+                new.append(core.deliver(path, self.folder))
             else:
                 os.unlink(path)
         if new:
+            self.received += new
+            self.shown = None
+            history.add_received(new)
             self._announce()
 
     def _announce(self):
@@ -216,32 +148,50 @@ class Receiver:
             print("another receiver is already running")
             return 0
         with self.lock:
-            return self._run()
+            self.watcher.start()
+            try:
+                while True:
+                    code = self._wait_for_file()
+                    if code is not None:
+                        return code
+                    if not self._linger():
+                        return 0
+            finally:
+                history.clear_incoming()
 
-    def _run(self):
+    def _wait_for_file(self):
+        """Returns None once something has been saved, or an exit code to stop with."""
         started, complained = time.monotonic(), False
         while True:
             finished, error = self._get(wait=True)
             if not finished:
                 return 0
             if not error:
-                break
+                return None
             if not complained:
                 complained = True
                 self.notifier.show("Couldn't receive a file", error, icon="dialog-error")
             if time.monotonic() - started > GIVE_UP_AFTER:
                 return 1
             self.notifier.pause(RETRY)
-        # More files often follow the first one. Collect them under the same notification.
+
+    def _linger(self):
+        """More files often follow the first one. Collect them under the same notification.
+
+        Returns True when another one is already on its way.
+        """
+        history.clear_incoming()
         last, count = time.monotonic(), len(self.received)
         while True:
             self.notifier.pause(2)
             _, error = self._get(wait=False)
             if len(self.received) != count:
                 last, count = time.monotonic(), len(self.received)
+            if self.watcher.files and not error:
+                return True
             quiet = time.monotonic() - last
             if error or quiet > MAX_LINGER or (quiet > LINGER and not self.notifier.ident):
-                return 0
+                return False
 
 
 def main():

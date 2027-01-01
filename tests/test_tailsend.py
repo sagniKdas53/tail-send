@@ -1,18 +1,21 @@
 """Run with: /usr/bin/python3 -m unittest discover tests"""
 import hashlib
+import json
 import os
+import socket
 import sys
 import tempfile
 import threading
 import time
 import unittest
 import zipfile
+from datetime import datetime, timezone
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from tailsend import core, receive  # noqa: E402
+from tailsend import core, history, progress, receive  # noqa: E402
 
 
 def write(path, data=b"hello"):
@@ -41,9 +44,13 @@ class Base(unittest.TestCase):
         patch = mock.patch.dict(os.environ, env)
         patch.start()
         self.addCleanup(patch.stop)
-        for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
+        for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
             os.environ.pop(name, None)
         self.downloads = self.p("home/Downloads")
+        self.socket = self.p("tailscaled.sock")
+        patch = mock.patch.object(progress, "SOCKETS", (self.socket,))
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def p(self, *parts):
         return os.path.join(self.root, *parts)
@@ -116,6 +123,36 @@ class Sending(Base):
             core.Transfer([write(self.p("src/a"))], self.device()).run()
 
 
+class TailnetStatus(Base):
+    def test_devices(self):
+        net = core.tailnet()
+        self.assertTrue(net.running)
+        self.assertEqual((net.me.name, net.me.ip), ("laptop", "100.64.0.1"))
+        self.assertEqual([(m.name, m.online, m.can_receive) for m in net.machines],
+                         [("old-phone", False, True), ("pi5", True, True), ("tab", True, True),
+                          ("tagged", True, False)])  # and no Mullvad servers
+        self.assertEqual(net.machines[1].dns, "pi5.tail1234.ts.net")
+
+    def test_ping(self):
+        self.assertEqual(core.ping("100.64.0.3"), "4ms, direct")
+        self.assertEqual(core.ping("100.64.0.2"), "61ms, relayed through blr")
+        self.assertIsNone(core.ping("100.64.0.5"))
+
+    def test_last_seen(self):
+        now = datetime(2027, 1, 1, 12, tzinfo=timezone.utc)
+        self.assertEqual(core.ago("2026-12-30T08:00:00.123456Z", now), "2 days ago")
+        self.assertEqual(core.ago("2027-01-01T11:00:00Z", now), "1 hour ago")
+        self.assertEqual(core.ago("0001-01-01T00:00:00Z", now), "")
+        self.assertEqual(core.ago("", now), "")
+
+    def test_settings_survive_each_other(self):
+        core.save_setting("receive", "folder", "~/100% mine")
+        core.remember_device("tab")
+        core.save_setting("tray", "watch_devices", "yes")
+        self.assertEqual(core.download_dir(), self.p("home/100% mine"))
+        self.assertEqual(core.load_config()["send"]["last_device"], "tab")
+
+
 @mock.patch.multiple(receive, LINGER=1, SLOW_AFTER=0.5, RETRY=0.5)
 class Receiving(Base):
     def test_waits_for_a_partial_file(self):
@@ -167,6 +204,61 @@ class Receiving(Base):
         write(self.p("inbox/a.txt"))
         receive.Receiver().run()
         self.assertEqual(self.saved(), ["a.txt", "x.mp4.incomplete"])
+
+    def serve(self, *messages, status="200 OK"):
+        """A tailscaled that sends these notifications, in the chunked form Go uses."""
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(self.socket)
+        server.listen()
+        links = [server]
+        self.addCleanup(lambda: [s.close() for s in links])
+
+        def work():
+            link, _ = server.accept()
+            links.append(link)
+            self.assertIn(b"Host: local-tailscaled.sock\r\n", link.recv(4096))
+            link.sendall(f"HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n\r\n".encode())
+            for message in messages:
+                body = json.dumps(message).encode() + b"\n"
+                link.sendall(b"%x\r\n%s\r\n" % (len(body), body))
+                time.sleep(0.1)
+        threading.Thread(target=work, daemon=True).start()
+
+    def test_shows_progress_and_remembers_what_arrived(self):
+        self.serve({"Version": "1"}, {"IncomingFiles": [
+            {"Name": "sunset.mp4", "Received": 600_000_000, "DeclaredSize": 1_500_000_000}]})
+        partial = write(self.p("inbox/sunset.mp4.n1.partial"))
+        seen = []
+        threading.Timer(1.5, lambda: (seen.append(history.read()["incoming"]),
+                                      os.rename(partial, self.p("inbox/sunset.mp4")))).start()
+        receiver = receive.Receiver()
+        with mock.patch.object(receiver.notifier, "show", wraps=receiver.notifier.show) as show, \
+                mock.patch.object(receiver, "_linger", return_value=False):
+            receiver.run()
+        self.assertIn(mock.call("Receiving sunset.mp4, 40%", "600.0 MB of 1.5 GB", passing=True), show.mock_calls)
+        self.assertEqual((seen[0]["name"], seen[0]["percent"]), ("sunset.mp4", 40))
+        state = history.read()
+        self.assertIsNone(state["incoming"])
+        self.assertEqual([f["path"] for f in state["received"]], [os.path.join(self.downloads, "sunset.mp4")])
+
+    def test_second_large_file_is_waited_for(self):
+        self.serve({"IncomingFiles": [{"Name": "b.mp4", "Received": 1, "DeclaredSize": 10}]})
+        write(self.p("inbox/a.txt"))
+        partial = write(self.p("inbox/b.mp4.n1.partial"))
+
+        def finish():
+            receiver.watcher.files = []
+            os.rename(partial, self.p("inbox/b.mp4"))
+        threading.Timer(4, finish).start()
+        receiver = receive.Receiver()
+        receiver.run()
+        self.assertEqual(self.saved(), ["a.txt", "b.mp4"])
+
+    def test_works_when_progress_is_refused(self):
+        self.serve(status="403 Forbidden")
+        write(self.p("inbox/a.txt"))
+        receive.Receiver().run()
+        self.assertEqual(self.saved(), ["a.txt"])
 
     def test_abandoned_upload_doesnt_keep_it_running(self):
         write(self.p("inbox/x.n1.partial"))
