@@ -1,0 +1,69 @@
+# Tail Send
+
+Send files with Tailscale's Taildrop from your Linux file manager, and have incoming files
+appear in Downloads by themselves. No `sudo` each time, and nothing running while no file is
+on its way.
+
+## Install
+
+Needs Tailscale, systemd and, for the window, `python3-gi` with GTK 3 (`gir1.2-gtk-3.0`).
+
+    ./install.sh                  # desktop
+    ./install.sh --headless       # only receive, for a server
+    ./install.sh --no-open-with   # leave "Open With" alone
+
+Run it as yourself. It asks for sudo once. Then restart the file managers:
+`thunar -q; killall dolphin`. Remove everything with `./uninstall.sh`.
+
+## Use
+
+- **Thunar:** right-click, Send To, Tail Send
+- **Dolphin:** right-click, Tail Send
+- **Others:** right-click, Open With, Tail Send
+
+Pick a device and press Send. Folders are sent as a zip. Taildrop refuses names with
+`: * " < > | \`, so those characters become `-`.
+
+Received files go to Downloads and never replace an existing file. To use another folder, put
+this in `~/.config/tail-send/config.ini`:
+
+    [receive]
+    folder = ~/Taildrop
+
+## How receiving works
+
+`tailscaled` already accepts files and keeps them in an inbox only root can read.
+`tail-receive.path` has systemd watch that folder. When a file starts to arrive, systemd starts
+`tail-receive`, which waits until it's complete, moves it to Downloads, shows a notification
+and exits soon after.
+
+## What the installer changes
+
+- Makes you Tailscale's *operator*. That gives your user control of all of Tailscale on this
+  computer, not only file sharing.
+- Adds `tail-receive.path` and `tail-receive.service` to `/etc/systemd/system`.
+- Pins your current default apps in `~/.config/mimeapps.list`, so that Tail Send shows up in
+  Open With but never becomes the app for a double-click.
+
+`uninstall.sh` reverts all three.
+
+## Limits
+
+- Taildrop only works between your own devices, and not with tagged ones. Send Files has to be
+  on in the Tailscale admin console.
+- There's no file size limit in Taildrop's code. A received file briefly exists twice, in the
+  inbox and in Downloads, so a 1.5 GB video needs 3 GB free (1.5 GB on each disk if `/var`
+  and your home are separate).
+- If you switch this computer to another Tailscale account, run `install.sh` again.
+
+## If something doesn't arrive
+
+    systemctl status tail-receive.path
+    journalctl -u tail-receive.service -e
+
+## Tests
+
+    /usr/bin/python3 -m unittest discover tests
+    BIG=1 /usr/bin/python3 -m unittest discover tests    # adds a 1.5 GB file
+
+They use a stand-in for the `tailscale` command, not a real tailnet.

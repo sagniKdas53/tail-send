@@ -1,0 +1,318 @@
+"""Everything that talks to the `tailscale` command or the disk. No GUI code here."""
+import configparser
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import zipfile
+from dataclasses import dataclass
+
+APP = "tail-send"
+# Taildrop refuses these in a file name, on every platform.
+_BAD_CHARS = re.compile(r'[\\/:*"<>|]')
+# The receiver appends ".<device id>.partial" while a file is in flight, so stay
+# well below the 255-byte limit of most filesystems.
+_MAX_NAME_BYTES = 200
+
+
+class TailscaleError(Exception):
+    """A failure with a message that is fit to show to the user."""
+
+
+def xdg(var, default):
+    return os.environ.get(var) or os.path.join(os.path.expanduser("~"), default)
+
+
+def config_path():
+    return os.path.join(xdg("XDG_CONFIG_HOME", ".config"), APP, "config.ini")
+
+
+def cache_dir():
+    path = os.path.join(xdg("XDG_CACHE_HOME", ".cache"), APP)
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def load_config():
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.read_dict({"receive": {"folder": ""}, "send": {"last_device": ""}})
+    try:
+        parser.read(config_path(), encoding="utf-8")
+    except (configparser.Error, UnicodeDecodeError) as err:
+        print(f"ignoring unreadable config: {err}")
+    return parser
+
+
+def remember_device(name):
+    parser = load_config()
+    parser["send"]["last_device"] = name
+    path = config_path()
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            parser.write(handle)
+    except OSError as err:
+        print(f"could not remember the device: {err}")
+
+
+def download_dir():
+    """Where received files go: the config setting, else the desktop's Downloads."""
+    chosen = load_config()["receive"]["folder"].strip()
+    if chosen:
+        return os.path.abspath(os.path.expanduser(chosen))
+    home = os.path.expanduser("~")
+    try:
+        out = subprocess.run(["xdg-user-dir", "DOWNLOAD"], capture_output=True,
+                             text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        out = ""
+    # xdg-user-dir answers with $HOME when Downloads isn't configured.
+    return out if out and out != home else os.path.join(home, "Downloads")
+
+
+def tailscale_bin():
+    found = shutil.which("tailscale") or shutil.which("tailscale", path="/usr/bin:/usr/sbin:/usr/local/bin")
+    if not found:
+        raise TailscaleError("Tailscale isn't installed.")
+    return found
+
+
+def explain(stderr):
+    """Turn the CLI's stderr into one sentence worth reading."""
+    text = " ".join(line.strip() for line in stderr.splitlines()
+                    if line.strip() and not line.lstrip().startswith("#")).strip()
+    low = text.lower()
+    if "access denied" in low or "permission denied" in low:
+        return ("Tailscale won't let this user send or receive files. Run: "
+                "sudo tailscale set --operator=$USER")
+    if "failed to connect to local" in low or "is tailscaled running" in low:
+        return "The Tailscale service isn't running."
+    return text or "Tailscale stopped without saying why."
+
+
+def run(args, timeout=15):
+    try:
+        done = subprocess.run([tailscale_bin(), *args], capture_output=True, text=True,
+                              errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise TailscaleError("Tailscale didn't answer in time.") from None
+    if done.returncode:
+        raise TailscaleError(explain(done.stderr or done.stdout))
+    return done.stdout
+
+
+# ---------------------------------------------------------------- devices
+
+@dataclass
+class Device:
+    ip: str
+    name: str
+    online: bool
+    detail: str = ""
+    os: str = ""
+
+
+def parse_targets(text):
+    """Parse `tailscale file cp --targets`: ip, name and an optional note, tab separated."""
+    devices = []
+    for line in text.splitlines():
+        cols = line.split("\t")
+        if len(cols) < 2 or not cols[0].strip():
+            continue
+        note = cols[2].strip() if len(cols) > 2 else ""
+        devices.append(Device(cols[0].strip(), cols[1].strip(),
+                              not note.startswith("offline"), note))
+    return devices
+
+
+def list_devices():
+    devices = parse_targets(run(["file", "cp", "--targets"]))
+    try:
+        peers = (json.loads(run(["status", "--json"])).get("Peer") or {}).values()
+    except (TailscaleError, ValueError):
+        peers = []  # only used for icons
+    by_ip = {ip: peer for peer in peers for ip in peer.get("TailscaleIPs") or []}
+    for device in devices:
+        device.os = (by_ip.get(device.ip, {}).get("OS") or "").lower()
+    return sorted(devices, key=lambda d: (not d.online, d.name.lower()))
+
+
+# ---------------------------------------------------------------- sending
+
+def safe_name(name):
+    """A name Taildrop will accept. Screenshots called 13:21:35.png are the usual victims."""
+    name = name.encode("utf-8", "replace").decode("utf-8")
+    name = _BAD_CHARS.sub("-", name)
+    name = "".join(c if c == " " or c.isprintable() else "-" for c in name).strip()
+    if name.endswith((".partial", ".deleted")):
+        name += ".file"
+    if len(name.encode()) > _MAX_NAME_BYTES:
+        stem, ext = os.path.splitext(name)
+        if len(ext.encode()) > 20:
+            stem, ext = name, ""
+        room = _MAX_NAME_BYTES - len(ext.encode())
+        name = stem.encode()[:room].decode("utf-8", "ignore").rstrip() + ext
+    return name if name not in ("", ".", "..") else "file"
+
+
+def _walk_files(folder):
+    """Regular files below folder. Skips sockets, pipes and dangling links."""
+    for root, dirs, files in os.walk(folder):
+        dirs.sort()
+        if not dirs and not files:
+            yield root, None
+        for name in sorted(files):
+            path = os.path.join(root, name)
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                yield path, info.st_size
+
+
+def path_size(path):
+    if os.path.isdir(path):
+        return sum(size or 0 for _, size in _walk_files(path))
+    return os.path.getsize(path)
+
+
+def human_size(count):
+    for unit in ("B", "KB", "MB", "GB"):
+        if count < 1000 or unit == "GB":
+            return f"{count:.0f} {unit}" if unit in ("B", "KB") else f"{count:.1f} {unit}"
+        count /= 1000
+    return ""
+
+
+class Cancelled(Exception):
+    pass
+
+
+class Transfer:
+    """Sends files one after another and reports progress through a callback.
+
+    on_progress(index, total, label, fraction) is called from the calling thread.
+    """
+
+    def __init__(self, paths, device, on_progress=lambda *a: None):
+        self.paths = paths
+        self.device = device
+        self.on_progress = on_progress
+        self.cancelled = False
+        self._proc = None
+
+    def cancel(self):
+        self.cancelled = True
+        proc = self._proc
+        if proc and proc.poll() is None:
+            proc.terminate()
+
+    def run(self):
+        for index, path in enumerate(self.paths):
+            name = os.path.basename(path.rstrip("/")) or "folder"
+            if self.cancelled:
+                raise Cancelled
+            if os.path.isdir(path):
+                with tempfile.TemporaryDirectory(prefix="zip-", dir=cache_dir()) as tmp:
+                    archive = os.path.join(tmp, "folder.zip")
+                    self._zip(path, archive, index, name)
+                    self._send(archive, safe_name(name + ".zip"), index)
+            elif os.path.isfile(path):
+                self._send(path, safe_name(name), index)
+            else:
+                raise TailscaleError(f"{name} isn't a file or folder that can be sent.")
+
+    def _zip(self, folder, archive, index, name):
+        total = path_size(folder)
+        free = shutil.disk_usage(os.path.dirname(archive)).free
+        if total > free:
+            raise TailscaleError(f"Not enough free space to zip {name}: it needs {human_size(total)}.")
+        parent = os.path.dirname(folder.rstrip("/"))
+        done = 0
+        # Level 1: most big folders are photos and video, which barely compress.
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED, allowZip64=True,
+                             compresslevel=1, strict_timestamps=False) as out:
+            for path, size in _walk_files(folder):
+                arc = os.path.relpath(path, parent)
+                if size is None:
+                    out.write(path, arc)
+                    continue
+                info = zipfile.ZipInfo.from_file(path, arc, strict_timestamps=False)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                with open(path, "rb") as src, out.open(info, "w") as dst:
+                    while chunk := src.read(1 << 20):
+                        if self.cancelled:
+                            raise Cancelled
+                        dst.write(chunk)
+                        done += len(chunk)
+                        self.on_progress(index, len(self.paths), f"Zipping {name}",
+                                         done / total if total else 1)
+
+    def _send(self, path, name, index):
+        size = os.path.getsize(path)
+        host = f"[{self.device.ip}]" if ":" in self.device.ip else self.device.ip
+        label = f"Sending {name}"
+        self.on_progress(index, len(self.paths), label, 0)
+        with tempfile.TemporaryFile() as err:
+            self._proc = subprocess.Popen(
+                [tailscale_bin(), "file", "cp", f"--name={name}", "--", path, host + ":"],
+                stdin=subprocess.DEVNULL, stdout=err, stderr=err)
+            while True:
+                try:
+                    code = self._proc.wait(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    sent = _read_offset(self._proc.pid, path)
+                    if sent is not None and size:
+                        # The last stretch is still in flight, so never claim 100% early.
+                        self.on_progress(index, len(self.paths), label, min(sent / size, 0.99))
+            if self.cancelled:
+                raise Cancelled
+            if code:
+                err.seek(0)
+                raise TailscaleError(explain(err.read().decode("utf-8", "replace")))
+        self.on_progress(index, len(self.paths), label, 1)
+
+
+def _read_offset(pid, path):
+    """How far process pid has read into path.
+
+    `tailscale file cp` only prints progress on a terminal, and the kernel knows anyway.
+    """
+    real = os.path.realpath(path)
+    try:
+        for fd in os.listdir(f"/proc/{pid}/fd"):
+            if os.readlink(f"/proc/{pid}/fd/{fd}") == real:
+                with open(f"/proc/{pid}/fdinfo/{fd}", encoding="ascii") as info:
+                    return int(info.readline().split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+# ---------------------------------------------------------------- receiving
+
+def deliver(src, folder):
+    """Move src into folder without ever replacing a file that is already there."""
+    stem, ext = os.path.splitext(os.path.basename(src))
+    number = 0
+    while True:
+        name = f"{stem} ({number}){ext}" if number else stem + ext
+        target = os.path.join(folder, name)
+        try:
+            os.link(src, target)  # fails if target exists, with no gap for a race
+        except FileExistsError:
+            number += 1
+            continue
+        except OSError:  # FAT, exFAT and some network mounts have no hard links
+            if os.path.lexists(target):
+                number += 1
+                continue
+            os.rename(src, target)
+            return target
+        os.unlink(src)
+        return target

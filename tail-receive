@@ -1,0 +1,10 @@
+#!/usr/bin/python3
+"""Saves waiting Taildrop files. Started by systemd, or by hand to test."""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from tailsend.receive import main  # noqa: E402
+
+sys.exit(main())
