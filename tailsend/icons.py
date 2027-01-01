@@ -1,6 +1,6 @@
 """The comet, in every colour it needs.
 
-The tray pulses from blue to another colour and back. Each step is a small SVG, drawn here
+The tray pulses from green to another colour and back. Each step is a small SVG, drawn here
 from one template, so a new colour is one line in COLOURS.
 """
 import math
@@ -12,11 +12,11 @@ from . import core
 STEPS = 8
 # The gradient from the head to the tips of the tail.
 COLOURS = {
-    "on": ("#7fe6ff", "#38a8f5", "#5b6cf8"),
+    "on": ("#b6f7a1", "#34d178", "#0c9f6e"),
     "off": ("#a9afb6", "#7d8590", "#5b626b"),
     "ping": ("#f3c1ff", "#b45cf5", "#7a35f0"),
-    "receive": ("#d9ff9a", "#3fdc7a", "#0ea765"),
-    "send": ("#fff6a8", "#ffcb35", "#ff941f"),
+    "receive": ("#8fe3ff", "#2f9dfb", "#4f5ff7"),
+    "send": ("#ffe98a", "#ffb01f", "#ff7a1a"),
 }
 PULSES = ("ping", "receive", "send")
 TEMPLATE = """<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
@@ -62,7 +62,7 @@ def _from_lab(light, a, b):
 
 
 def blend(start, end, amount):
-    """Blue and yellow meet in a dull grey, so the middle is made lighter: a glint, not a smudge."""
+    """Green and purple meet in a dull grey, so the middle is made lighter: a glint, not a smudge."""
     first, last = _to_lab(start), _to_lab(end)
     light, a, b = (x + (y - x) * amount for x, y in zip(first, last))
     lost = math.hypot(*first[1:]) * (1 - amount) + math.hypot(*last[1:]) * amount - math.hypot(a, b)
@@ -70,14 +70,14 @@ def blend(start, end, amount):
 
 
 def draw(colour, step=STEPS):
-    """step 0 is the resting blue, STEPS is the full colour."""
+    """step 0 is the resting green, STEPS is the full colour."""
     amount = (1 - math.cos(math.pi * step / STEPS)) / 2
     stops = [blend(x, y, amount) for x, y in zip(COLOURS["on"], COLOURS[colour])]
     return TEMPLATE.format(*stops, "#d5d9dd" if colour == "off" else "#ffffff")
 
 
 def pulse(colour):
-    """The names of the frames of one pulse, starting just after the resting blue."""
+    """The names of the frames of one pulse, starting just after the resting green."""
     up = [f"tail-send-{colour}-{step}" for step in range(1, STEPS + 1)]
     return up + up[-2::-1] + ["tail-send-on"]
 
@@ -87,8 +87,11 @@ def write_all(folder):
     drawings = {"on": draw("on"), "off": draw("off")}
     drawings.update({f"{c}-{step}": draw(c, step) for c in PULSES for step in range(1, STEPS + 1)})
     for name, text in drawings.items():
-        with open(os.path.join(folder, f"tail-send-{name}.svg"), "w", encoding="utf-8") as handle:
+        target = os.path.join(folder, f"tail-send-{name}.svg")
+        # Rewriting a file in place goes unnoticed by panels that remember icons. Replacing it doesn't.
+        with open(target + ".new", "w", encoding="utf-8") as handle:
             handle.write(text)
+        os.replace(target + ".new", target)
 
 
 def folder():

@@ -39,10 +39,10 @@ The tray icon starts when you log in. Its menu has:
 ![ping](icons/tail-send-ping.svg) ![receiving](icons/tail-send-receive.svg)
 ![sending](icons/tail-send-send.svg)
 
-The icon is a blue comet. It turns grey while Tailscale is disconnected, and pulses:
+The icon is a green comet. It turns grey while Tailscale is disconnected, and pulses:
 
 - **purple** during a ping, or when Tailscale connects or disconnects
-- **green** while a file is being received
+- **blue** while a file is being received
 - **yellow** while a file is being sent
 
 The colours are in `tailsend/icons.py`, which draws every step during installation. The files in

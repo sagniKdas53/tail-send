@@ -211,7 +211,7 @@ class TailnetStatus(Base):
 
 
 class Comet(Base):
-    def test_every_frame_exists_and_pulses_return_to_blue(self):
+    def test_every_frame_exists_and_pulses_return_to_green(self):
         icons.write_all(self.p("icons"))
         for colour in icons.PULSES:
             frames = icons.pulse(colour)

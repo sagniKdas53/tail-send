@@ -20,7 +20,7 @@ SIZE = 64
 STATES = ("on", "off", "ping", "receive", "send")
 BADGES = {
     "ping": ("#a04df3", '<circle cx="18" cy="18" r="5.5" fill="#fff"/>'),
-    "receive": ("#1f9d57", '<path d="M18 9v16M11 18.5l7 7 7-7"/>'),
+    "receive": ("#1f7fe0", '<path d="M18 9v16M11 18.5l7 7 7-7"/>'),
     "send": ("#c98a00", '<path d="M18 27V11M11 17.5l7-7 7 7"/>'),
 }
 BADGE = ('<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">'
