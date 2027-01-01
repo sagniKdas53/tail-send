@@ -79,8 +79,8 @@ class Window(Gtk.ApplicationWindow):
         box.pack_start(scroller, True, True, 0)
 
         self.progress_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        self.progress_label = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE)
-        self.progress = Gtk.ProgressBar()
+        self.progress_label = Gtk.Label(xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=48)
+        self.progress = Gtk.ProgressBar(pulse_step=0.06)
         self.progress_box.pack_start(self.progress_label, False, False, 0)
         self.progress_box.pack_start(self.progress, False, False, 0)
         box.pack_start(self.progress_box, False, False, 0)
@@ -254,6 +254,10 @@ class Window(Gtk.ApplicationWindow):
 
     def _on_progress(self, index, total, label, fraction):
         count = f" ({index + 1} of {total})" if total > 1 else ""
+        if fraction is None:
+            self.progress_label.set_text(f"{label}{count}")
+            self.progress.pulse()
+            return
         self.progress_label.set_text(f"{label}{count}  {fraction:.0%}")
         self.progress.set_fraction((index + fraction) / total)
 

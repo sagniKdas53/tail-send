@@ -7,9 +7,12 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
+
+from . import progress
 
 APP = "tail-send"
 # Taildrop refuses these in a file name, on every platform.
@@ -17,6 +20,11 @@ _BAD_CHARS = re.compile(r'[\\/:*"<>|]')
 # The receiver appends ".<device id>.partial" while a file is in flight, so stay
 # well below the 255-byte limit of most filesystems.
 _MAX_NAME_BYTES = 200
+SLOW_ANSWER = 12   # seconds without movement before saying that the device isn't responding
+NO_ANSWER = 60     # ... and before giving up, if it never took a single byte
+# Without real progress, what the command has read from disk is a fair guess for big files only:
+# the first few hundred KB disappear into buffers at once, whether or not the device is there.
+_GUESS_FROM = 20_000_000
 
 
 class TailscaleError(Exception):
@@ -89,6 +97,7 @@ def tailscale_bin():
 
 def explain(stderr):
     """Turn the CLI's stderr into one sentence worth reading."""
+    stderr = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", stderr)
     text = " ".join(line.strip() for line in stderr.splitlines()
                     if line.strip() and not line.lstrip().startswith("#")).strip()
     low = text.lower()
@@ -97,6 +106,8 @@ def explain(stderr):
                 "sudo tailscale set --operator=$USER")
     if "failed to connect to local" in low or "is tailscaled running" in low:
         return "The Tailscale service isn't running."
+    if "502 bad gateway" in low or "i/o timeout" in low or "deadline exceeded" in low:
+        return "The other device didn't answer. Wake it up and check that Tailscale is connected on it."
     return text or "Tailscale stopped without saying why."
 
 
@@ -290,7 +301,8 @@ class Cancelled(Exception):
 class Transfer:
     """Sends files one after another and reports progress through a callback.
 
-    on_progress(index, total, label, fraction) is called from the calling thread.
+    on_progress(index, total, label, fraction) is called from the calling thread. A fraction of
+    None means that something is happening, but not how far along it is.
     """
 
     def __init__(self, paths, device, on_progress=lambda *a: None):
@@ -299,6 +311,7 @@ class Transfer:
         self.on_progress = on_progress
         self.cancelled = False
         self._proc = None
+        self._watcher = progress.Watcher()
 
     def cancel(self):
         self.cancelled = True
@@ -307,6 +320,13 @@ class Transfer:
             proc.terminate()
 
     def run(self):
+        self._watcher.start()
+        try:
+            self._run()
+        finally:
+            self._watcher.stop()
+
+    def _run(self):
         for index, path in enumerate(self.paths):
             name = os.path.basename(path.rstrip("/")) or "folder"
             if self.cancelled:
@@ -350,27 +370,51 @@ class Transfer:
     def _send(self, path, name, index):
         size = os.path.getsize(path)
         host = f"[{self.device.ip}]" if ":" in self.device.ip else self.device.ip
-        label = f"Sending {name}"
-        self.on_progress(index, len(self.paths), label, 0)
+        self.on_progress(index, len(self.paths), f"Waiting for {self.device.name}", None)
         with tempfile.TemporaryFile() as err:
             self._proc = subprocess.Popen(
                 [tailscale_bin(), "file", "cp", f"--name={name}", "--", path, host + ":"],
                 stdin=subprocess.DEVNULL, stdout=err, stderr=err)
+            best, moved = 0, time.monotonic()
             while True:
                 try:
                     code = self._proc.wait(timeout=0.25)
                     break
                 except subprocess.TimeoutExpired:
-                    sent = _read_offset(self._proc.pid, path)
-                    if sent is not None and size:
-                        # The last stretch is still in flight, so never claim 100% early.
-                        self.on_progress(index, len(self.paths), label, min(sent / size, 0.99))
+                    sent = self._sent(path, name, size)
+                if sent is not None and sent > best:
+                    best, moved = sent, time.monotonic()
+                still = time.monotonic() - moved
+                if self._watcher.connected and not best and still > NO_ANSWER:
+                    self._proc.terminate()
+                    self._proc.wait()
+                    raise TailscaleError(f"{self.device.name} didn't answer. Wake it up and check that "
+                                         "Tailscale is connected on it.")
+                self.on_progress(index, len(self.paths), *self._describe(name, best, size, still, sent is not None))
             if self.cancelled:
                 raise Cancelled
             if code:
                 err.seek(0)
                 raise TailscaleError(explain(err.read().decode("utf-8", "replace")))
-        self.on_progress(index, len(self.paths), label, 1)
+        self.on_progress(index, len(self.paths), f"Sent {name}", 1)
+
+    def _sent(self, path, name, size):
+        """Bytes the device has taken, or None if there's no way to know."""
+        if self._watcher.connected:
+            return self._watcher.sent.get(name, 0)
+        return _read_offset(self._proc.pid, path) if size >= _GUESS_FROM else None
+
+    def _describe(self, name, sent, size, still, known):
+        device = self.device.name
+        if known and still > SLOW_ANSWER:
+            return f"{device} isn't responding. Is it awake, with Tailscale connected?", None
+        if not known:
+            return f"Sending {name}", None
+        if not sent:
+            return f"Waiting for {device}", None
+        if sent >= size:
+            return f"Waiting for {device} to confirm", None
+        return f"Sending {name}", sent / size
 
 
 def _read_offset(pid, path):

@@ -59,6 +59,26 @@ class Base(unittest.TestCase):
         return sorted(n for n in os.listdir(self.downloads) if not n.startswith("."))
 
 
+    def serve(self, *messages, status="200 OK"):
+        """A tailscaled that sends these notifications, in the chunked form Go uses."""
+        server = socket.socket(socket.AF_UNIX)
+        server.bind(self.socket)
+        server.listen()
+        links = [server]
+        self.addCleanup(lambda: [s.close() for s in links])
+
+        def work():
+            link, _ = server.accept()
+            links.append(link)
+            self.assertIn(b"Host: local-tailscaled.sock\r\n", link.recv(4096))
+            link.sendall(f"HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n\r\n".encode())
+            for message in messages:
+                body = json.dumps(message).encode() + b"\n"
+                link.sendall(b"%x\r\n%s\r\n" % (len(body), body))
+                time.sleep(0.1)
+        threading.Thread(target=work, daemon=True).start()
+
+
 class Names(unittest.TestCase):
     def test_screenshot_with_colons(self):
         self.assertEqual(core.safe_name("Screenshot_2027-01-01_13:21:35:233.png"),
@@ -106,6 +126,42 @@ class Sending(Base):
             self.assertIsNone(made.testzip())
         self.assertEqual(os.listdir(core.cache_dir()), [])
 
+    def labels(self, size=250_000):
+        """What the window shows while one file is sent."""
+        seen = []
+        path = write(self.p("src/shot.png"), b"x" * size)
+        try:
+            core.Transfer([path], self.device(), lambda i, n, label, f: seen.append((label, f))).run()
+        except core.TailscaleError as err:
+            seen.append((str(err), None))
+        return seen
+
+    def test_sleeping_device_never_shows_99_percent(self):
+        write(self.p("asleep"))
+        self.serve({"OutgoingFiles": [{"Name": "shot.png", "Sent": 0, "DeclaredSize": 250_000}]})
+        with mock.patch.multiple(core, SLOW_ANSWER=1, NO_ANSWER=2):
+            seen = self.labels()
+        self.assertEqual({fraction for _, fraction in seen}, {None})
+        self.assertIn("Waiting for tab", seen[0][0])
+        self.assertTrue(any("isn't responding" in label for label, _ in seen))
+        self.assertIn("didn't answer", seen[-1][0])
+
+    def test_small_file_without_progress_details_makes_no_claims(self):
+        write(self.p("asleep"))
+        os.environ["FAKE_DIAL"] = "1"
+        seen = self.labels()
+        self.assertEqual({fraction for _, fraction in seen}, {None})
+        self.assertIn("didn't answer", seen[-1][0])
+        self.assertNotIn("\x1b", seen[-1][0])
+
+    def test_progress_is_what_the_device_has_taken(self):
+        os.environ["FAKE_RATE"] = "100000"
+        self.serve({"OutgoingFiles": [{"Name": "shot.png", "Sent": 100_000, "DeclaredSize": 250_000}]},
+                   {"OutgoingFiles": [{"Name": "shot.png", "Sent": 200_000, "DeclaredSize": 250_000}]})
+        seen = self.labels()
+        self.assertIn(("Sending shot.png", 0.8), seen)
+        self.assertEqual(seen[-1], ("Sent shot.png", 1))
+
     def test_progress_moves_and_cancel_stops(self):
         os.environ["FAKE_RATE"] = str(20e6)
         path = write(self.p("src/big.bin"), b"x" * 40_000_000)
@@ -114,8 +170,9 @@ class Sending(Base):
         threading.Timer(1.2, transfer.cancel).start()
         with self.assertRaises(core.Cancelled):
             transfer.run()
-        self.assertEqual(seen, sorted(seen))
-        self.assertTrue(any(0 < f < 1 for f in seen), seen)
+        known = [f for f in seen if f is not None]
+        self.assertEqual(known, sorted(known))
+        self.assertTrue(any(0 < f < 1 for f in known), seen)
 
     def test_permission_error_says_what_to_do(self):
         write(self.p("denied"))
@@ -151,6 +208,38 @@ class TailnetStatus(Base):
         core.save_setting("tray", "watch_devices", "yes")
         self.assertEqual(core.download_dir(), self.p("home/100% mine"))
         self.assertEqual(core.load_config()["send"]["last_device"], "tab")
+
+
+class OwnIcon(Base):
+    def setUp(self):
+        super().setUp()
+        try:
+            from tailsend import iconset  # pylint: disable=import-outside-toplevel
+        except (ImportError, ValueError) as err:
+            self.skipTest(f"no GdkPixbuf here: {err}")
+        self.iconset = iconset
+
+    def picture(self, name, color):
+        return write(self.p("src", name), f'<svg xmlns="http://www.w3.org/2000/svg" width="200" height="50">'
+                     f'<rect width="200" height="50" fill="{color}"/></svg>'.encode())
+
+    def test_choose_replace_and_reset(self):
+        self.assertIsNone(self.iconset.chosen())
+        self.iconset.choose(self.picture("a.svg", "red"))
+        first, name = self.iconset.chosen()
+        self.assertEqual(sorted(os.listdir(first)), [f"{name}-{s}.png" for s in ("busy", "off", "on")])
+        self.iconset.choose(self.picture("b.svg", "blue"))
+        self.assertNotEqual(self.iconset.chosen()[0], first)
+        self.assertFalse(os.path.exists(first))
+        self.iconset.reset()
+        self.assertIsNone(self.iconset.chosen())
+
+    def test_not_a_picture_keeps_the_old_icon(self):
+        self.iconset.choose(self.picture("a.svg", "red"))
+        before = self.iconset.chosen()
+        with self.assertRaises(Exception):
+            self.iconset.choose(write(self.p("src/x.txt")))
+        self.assertEqual(self.iconset.chosen(), before)
 
 
 @mock.patch.multiple(receive, LINGER=1, SLOW_AFTER=0.5, RETRY=0.5)
@@ -204,25 +293,6 @@ class Receiving(Base):
         write(self.p("inbox/a.txt"))
         receive.Receiver().run()
         self.assertEqual(self.saved(), ["a.txt", "x.mp4.incomplete"])
-
-    def serve(self, *messages, status="200 OK"):
-        """A tailscaled that sends these notifications, in the chunked form Go uses."""
-        server = socket.socket(socket.AF_UNIX)
-        server.bind(self.socket)
-        server.listen()
-        links = [server]
-        self.addCleanup(lambda: [s.close() for s in links])
-
-        def work():
-            link, _ = server.accept()
-            links.append(link)
-            self.assertIn(b"Host: local-tailscaled.sock\r\n", link.recv(4096))
-            link.sendall(f"HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n\r\n".encode())
-            for message in messages:
-                body = json.dumps(message).encode() + b"\n"
-                link.sendall(b"%x\r\n%s\r\n" % (len(body), body))
-                time.sleep(0.1)
-        threading.Thread(target=work, daemon=True).start()
 
     def test_shows_progress_and_remembers_what_arrived(self):
         self.serve({"Version": "1"}, {"IncomingFiles": [

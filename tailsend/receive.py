@@ -14,7 +14,7 @@ import time
 
 from . import core, history
 from .notify import Notifier
-from .progress import IncomingWatcher
+from .progress import Watcher
 
 WROTE = re.compile(r"^wrote .* as (?P<path>/.*) \((?P<size>\d+) bytes\)$")
 SLOW_AFTER = 3          # seconds before saying that a file is on its way
@@ -29,7 +29,7 @@ class Receiver:
         self.folder = folder or core.download_dir()
         self.staging = os.path.join(self.folder, ".tail-send-incoming")
         self.notifier = Notifier()
-        self.watcher = IncomingWatcher()
+        self.watcher = Watcher()
         self.received = []
         self.shown = None  # the last progress shown, as (time, name, percent)
 

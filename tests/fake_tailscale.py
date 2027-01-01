@@ -66,6 +66,12 @@ elif args[:2] == ["file", "cp"]:
         fail("directories not supported")
     if BAD.search(name) or name.strip() != name or len(name.encode()) > 255:
         fail("400 Bad Request: invalid filename")
+    if os.path.exists(os.path.join(ROOT, "asleep")):  # the device never answers
+        with open(path, "rb") as src:
+            src.read()
+            print("\r\x1b[K# warning: tab is not replying; trying anyway", file=sys.stderr, flush=True)
+            time.sleep(float(os.environ.get("FAKE_DIAL", "600")))
+        fail("502 Bad Gateway: ")
     rate = float(os.environ.get("FAKE_RATE", "0"))
     with open(path, "rb") as src, open(os.path.join(SENT, name), "wb") as dst:
         while chunk := src.read(1 << 20):

@@ -32,6 +32,8 @@ The tray icon starts when you log in. Its menu has:
 - the files you received last, and a percentage while one is arriving
 - connecting and disconnecting Tailscale
 - an optional notification when a device comes online or goes offline
+- **Change icon…**, to use a picture of your own. It's faded while disconnected and gets a green
+  badge while receiving
 
 Received files go to Downloads and never replace an existing file. To use another folder, put
 this in `~/.config/tail-send/config.ini`:
@@ -72,6 +74,11 @@ it does, files still arrive, without the percentage.
 
     systemctl status tail-receive.path
     journalctl -u tail-receive.service -e
+
+## Not affiliated
+
+Tail Send is an independent project. Tailscale and Taildrop are trademarks of Tailscale Inc.,
+which hasn't made or endorsed it.
 
 ## Tests
 

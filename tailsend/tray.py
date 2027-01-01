@@ -4,7 +4,9 @@ It only displays. Files are received by systemd starting tail-receive, whether o
 """
 import os
 import subprocess
+import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import gi
@@ -13,7 +15,7 @@ gi.require_version("Gdk", "3.0")
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 
-from . import core, history  # noqa: E402
+from . import core, history, iconset  # noqa: E402
 from .notify import Notifier  # noqa: E402
 
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -37,11 +39,14 @@ class Icon:
 
     def __init__(self):
         self.name = None
+        own = iconset.chosen()
+        self.folder, self.base = own or (ICONS, "tail-send")
+        self.extension = ".png" if own else ".svg"
         library = find_indicator()
         self.indicator = self.status = None
         if library:
             self.indicator = library.Indicator.new_with_path(
-                "tail-send", "tail-send-off", library.IndicatorCategory.COMMUNICATIONS, ICONS)
+                "tail-send", self.base + "-off", library.IndicatorCategory.COMMUNICATIONS, self.folder)
             self.indicator.set_status(library.IndicatorStatus.ACTIVE)
             self.indicator.set_title("Tail Send")
         else:
@@ -59,14 +64,15 @@ class Icon:
         if self.indicator:
             self.indicator.set_menu(menu)
 
-    def set_icon(self, name, text):
+    def set_icon(self, state, text):
+        name = f"{self.base}-{state}"
         if (name, text) == self.name:
             return
         self.name = (name, text)
         if self.indicator:
             self.indicator.set_icon_full(name, text)
         else:
-            self.status.set_from_file(os.path.join(ICONS, name + ".svg"))
+            self.status.set_from_file(os.path.join(self.folder, name + self.extension))
             self.status.set_tooltip_text(text)
 
 
@@ -137,11 +143,11 @@ class Tray:
         incoming = state["incoming"]
         net = self.net
         if incoming:
-            self.icon.set_icon("tail-send-busy", "Receiving a file")
+            self.icon.set_icon("busy", "Receiving a file")
         elif net and net.running:
-            self.icon.set_icon("tail-send-on", "Tailscale is connected")
+            self.icon.set_icon("on", "Tailscale is connected")
         else:
-            self.icon.set_icon("tail-send-off", "Tailscale is not connected")
+            self.icon.set_icon("off", "Tailscale is not connected")
         shape = (self.error, net and (net.state, net.me.ip, [
             (m.name, m.ip, m.online, m.can_receive, None if m.online else core.ago(m.last_seen))
             for m in net.machines]), [f["path"] for f in state["received"]], bool(incoming))
@@ -208,6 +214,9 @@ class Tray:
             menu.append(item("Disconnect Tailscale", self.switch, "down"))
         elif net and net.state != "NeedsLogin":
             menu.append(item("Connect Tailscale", self.switch, "up"))
+        menu.append(item("Change icon…", self.change_icon))
+        if iconset.chosen():
+            menu.append(item("Use the built-in icon", self.reset_icon))
         menu.append(item("Quit", self.app.quit))
         menu.show_all()
         self.icon.set_menu(menu)
@@ -286,6 +295,25 @@ class Tray:
             GLib.idle_add(self.poll)
         threading.Thread(target=work, daemon=True).start()
 
+    def change_icon(self):
+        dialog = Gtk.FileChooserNative(title="Choose a tray icon", action=Gtk.FileChooserAction.OPEN)
+        pictures = Gtk.FileFilter()
+        pictures.set_name("Pictures")
+        pictures.add_pixbuf_formats()
+        dialog.add_filter(pictures)
+        if dialog.run() != Gtk.ResponseType.ACCEPT:
+            return
+        try:
+            iconset.choose(dialog.get_filename())
+        except (GLib.Error, OSError) as err:
+            self.say("That picture can't be used", str(getattr(err, "message", err)), "dialog-error")
+            return
+        self.app.restart()
+
+    def reset_icon(self):
+        iconset.reset()
+        self.app.restart()
+
     def _set_watching(self, check):
         core.save_setting("tray", "watch_devices", "yes" if check.get_active() else "no")
 
@@ -296,6 +324,12 @@ class App(Gtk.Application):
     def __init__(self):
         super().__init__(application_id="io.github.tailsend.tray", flags=Gio.ApplicationFlags.FLAGS_NONE)
         self.tray = None
+        self.again = False
+
+    def restart(self):
+        """Panels look for an icon where it was when the tray started, so start over."""
+        self.again = True
+        self.quit()
 
     def do_activate(self):  # pylint: disable=arguments-differ
         if not self.tray:
@@ -304,4 +338,9 @@ class App(Gtk.Application):
 
 
 def main():
-    return App().run([])
+    app = App()
+    code = app.run([])
+    if app.again:
+        time.sleep(0.5)  # let go of the name on the bus, or the new one would think it's a duplicate
+        os.execv(sys.executable, [sys.executable, os.path.join(HERE, "tail-send-tray")])
+    return code
