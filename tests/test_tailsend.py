@@ -243,7 +243,7 @@ class NightSky(Base):
         self.assertNotIn("tail-send-busy.svg", there)
         self.assertIn("keep-me.svg", there)
 
-    def test_the_dipper_is_a_gauge(self):
+    def test_orion_is_a_gauge(self):
         for total in (1, 2, 7, 8, 40):
             lit = [icons.lit_stars(online, total) for online in range(total + 1)]
             self.assertEqual(lit, sorted(lit))

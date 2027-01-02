@@ -39,11 +39,11 @@ The tray icon starts when you log in. Its menu has:
 ![ping](icons/tail-send-ping.svg) ![receiving](icons/tail-send-receive.svg)
 ![sending](icons/tail-send-send.svg)
 
-The icon is the Big Dipper, used as a gauge. The more of your devices are online, the more of its
+The icon is Orion, used as a gauge. The more of your devices are online, the more of its
 stars are lit. It glows when every one is, and as long as one is missing, at least one star is dim.
 
 - a **ping** spreads through the stars in purple
-- a file coming in is a **blue comet** falling towards the end of the handle
+- a file coming in is a **blue comet** falling towards Orion's foot
 - a file going out is an **amber comet** leaving from there
 - without a connection, all the stars are grey
 

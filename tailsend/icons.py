@@ -1,8 +1,8 @@
 """The night sky in the panel.
 
-At rest the icon is the Big Dipper, used as a gauge: the more of your devices are online, the more
+At rest the icon is Orion, used as a gauge: the more of your devices are online, the more
 of its stars are lit, and it glows when all of them are. Files are comets. An incoming one falls
-towards the end of the handle at the lower left, an outgoing one leaves from there. Every frame is
+towards the star at the lower left, an outgoing one leaves from there. Every frame is
 a small SVG drawn here from a few numbers.
 """
 import math
@@ -11,11 +11,11 @@ import sys
 
 from . import core
 
-# The Big Dipper, tilted to fill a 64 x 64 canvas, with its bowl a bit deeper than in the real sky so
-# that it stays open in a small icon: x, y and size. They light up in this order, from the end of
-# the handle (Alkaid) to the front of the bowl (Dubhe).
-STARS = ((8, 54, 5.8), (12, 39, 4.4), (21, 29, 4.6), (33, 24, 3.9), (39, 39, 4.5), (57, 32, 4.7), (55, 10, 5.8))
-LINES = ((0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 3))
+# Orion on a 64 x 64 canvas, straightened a little so that it looks balanced in a small icon: x, y and
+# size. They light up in this order, from the feet (Saiph, Rigel) over the belt (Alnitak, Alnilam,
+# Mintaka) to the shoulders (Betelgeuse, Bellatrix).
+STARS = ((17, 56, 5.4), (50, 53, 6.0), (25, 35, 4.4), (32, 32, 4.4), (39, 29, 4.4), (15, 9, 6.0), (47, 11, 5.2))
+LINES = ((0, 1), (0, 2), (1, 4), (2, 3), (3, 4), (2, 5), (4, 6), (5, 6))
 HOME = STARS[0]
 LIT, LINE = "#c4f8b4", "#34d178"
 DIM = "#7d8590"
@@ -43,7 +43,7 @@ def _star(x, y, size, colour):
 
 
 def sky(lit, wave=None):
-    """The Dipper with this many stars lit. wave is how far a ping has travelled, 0 to 1."""
+    """Orion with this many stars lit. wave is how far a ping has travelled, 0 to 1."""
     full = lit == len(STARS)
     glow = "".join(f'<circle cx="{x}" cy="{y}" r="{size * 1.75:.1f}" fill="{LINE}" fill-opacity=".38"/>'
                    for x, y, size in STARS) if full else ""
@@ -69,7 +69,8 @@ def comet(kind, step):
     away = 1 - along if kind == "receive" else along
     scale = 0.98 - 0.5 * away
     # The head travels between just off home and the upper right corner.
-    x, y = 21 + 36 * away, 43 - 36 * away
+    near = HOME[0] + 9, HOME[1] - 9
+    x, y = near[0] + (57 - near[0]) * away, near[1] + (7 - near[1]) * away
     turn = f"rotate(180 {x:.1f} {y:.1f}) " if kind == "receive" else ""
     place = f"{turn}translate({x - 44 * scale:.1f} {y - 20 * scale:.1f}) scale({scale:.2f})"
     # Home flares as a comet arrives or leaves.
@@ -79,7 +80,7 @@ def comet(kind, step):
 
 
 def lit_stars(online, total):
-    """How much of the Dipper to light for this many of your other devices.
+    """How much of Orion to light for this many of your other devices.
 
     This computer counts too. All seven only when everything is online, and always at least one.
     """
