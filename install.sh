@@ -65,7 +65,7 @@ if [[ $HEADLESS == no ]]; then
 Type=Application
 Version=1.0
 Name=Tail Send
-Icon=$APP/icons/tail-send-on.svg
+Icon=$APP/icons/tail-send-app.svg
 Exec="$APP/tail-send" %F
 EOF
 
@@ -88,7 +88,7 @@ X-KDE-Priority=TopLevel
 
 [Desktop Action tailSend]
 Name=Tail Send
-Icon=$APP/icons/tail-send-on.svg
+Icon=$APP/icons/tail-send-app.svg
 Exec="$APP/tail-send" %F
 EOF
   chmod +x "$MENUS/tail-send.desktop"   # KDE ignores user menus that aren't executable
@@ -104,7 +104,7 @@ Type=Application
 Name=Tail Send Tray
 Comment=Your Tailscale devices and received files, in the panel
 Exec="$APP/tail-send-tray"
-Icon=$APP/icons/tail-send-on.svg
+Icon=$APP/icons/tail-send-sky-7.svg
 Terminal=false
 Categories=Network;
 EOF

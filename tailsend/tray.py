@@ -48,7 +48,7 @@ class Icon:
             # XFCE's indicator plugin sorts by this name, capitals first. System icons such as
             # blueman and nm-applet are lowercase, so this stays among the apps, next to MEGAsync.
             self.indicator = library.Indicator.new_with_path(
-                "TailSend", self.base + "-off", library.IndicatorCategory.APPLICATION_STATUS, self.folder)
+                "TailSend", self.still("off"), library.IndicatorCategory.APPLICATION_STATUS, self.folder)
             self.indicator.set_status(library.IndicatorStatus.ACTIVE)
             self.indicator.set_title("Tail Send")
         else:
@@ -66,14 +66,15 @@ class Icon:
         if self.indicator:
             self.indicator.set_menu(menu)
 
-    def still(self, state):
-        return f"{self.base}-{state}"
+    def still(self, state, online=0):
+        if self.own or state == "off":
+            return f"{self.base}-{state}"
+        return icons.resting(online)
 
-    def pulse(self, state):
-        """One pulse, as the names of its frames. It ends on the resting icon."""
+    def frames(self, state, online=0):
         if self.own:
             return [self.still(state)] * 8 + [self.still("on")] * 8
-        return icons.pulse(state)
+        return icons.frames(state, online)
 
     def set_icon(self, name, text):
         if (name, text) == self.name:
@@ -86,24 +87,31 @@ class Icon:
             self.status.set_tooltip_text(text)
 
 
-class Pulse:
-    """Shows what is going on. A pulse always finishes, so even a quick ping can be seen."""
+class Show:
+    """Plays what is going on. A scene always finishes, so even a quick ping can be seen."""
 
-    TEXT = {"on": "Tailscale is connected", "off": "Tailscale is not connected",
-            "ping": "Working…", "receive": "Receiving a file", "send": "Sending a file"}
+    TEXT = {"ping": "Working…", "receive": "Receiving a file", "send": "Sending a file"}
 
     def __init__(self, icon):
         self.icon = icon
-        self.resting = "off"
+        self.connected, self.online = False, 0
         self.moving = []    # "receive" and "send", or both, which then take turns
         self.jobs = 0       # pings and switches that are still running
-        self.once = []      # things too short to be seen otherwise, one pulse each
-        self.frames = []
+        self.once = []      # things too short to be seen otherwise, one scene each
+        self.scene = []
         self.timer = None
 
-    def rest(self, connected, moving):
-        self.resting, self.moving = "on" if connected else "off", moving
+    def rest(self, connected, online, moving):
+        self.connected, self.online, self.moving = connected, online, moving
         self.wake()
+
+    def _rest_now(self):
+        if not self.connected:
+            self.icon.set_icon(self.icon.still("off"), "Tailscale is not connected")
+            return
+        others = "no other device" if not self.online else \
+            f"{self.online} other device{'s' if self.online > 1 else ''}"
+        self.icon.set_icon(self.icon.still("on", self.online), f"Connected, {others} online")
 
     def begin(self):
         self.jobs += 1
@@ -118,7 +126,7 @@ class Pulse:
         self.wake()
 
     def _next(self):
-        """What to pulse now, or nothing."""
+        """What to play now, or nothing."""
         if self.once:
             return [self.once.pop(0)]
         return ["ping"] if self.jobs else self.moving
@@ -128,18 +136,20 @@ class Pulse:
             return
         states = self._next()
         if not states:
-            self.icon.set_icon(self.icon.still(self.resting), self.TEXT[self.resting])
-        elif not Gtk.Settings.get_default().get_property("gtk-enable-animations"):
-            # Hold the colour instead of pulsing. Look again in a while, for when it's over.
-            self.icon.set_icon(self.icon.pulse(states[0])[icons.STEPS - 1], self.TEXT[states[0]])
-            self.timer = GLib.timeout_add(1000, self._again)
-        else:
-            self.frames = [(name, self.TEXT[state]) for state in states for name in self.icon.pulse(state)]
+            self._rest_now()
+            return
+        self.scene = [(name, self.TEXT[state]) for state in states
+                      for name in self.icon.frames(state, self.online)]
+        if Gtk.Settings.get_default().get_property("gtk-enable-animations"):
             self.timer = GLib.timeout_add(FRAME_MS, self._tick)
+        else:
+            # Hold one picture instead. Look again in a while, for when it's over.
+            self.icon.set_icon(*self.scene[len(self.scene) // 2])
+            self.timer = GLib.timeout_add(1000, self._again)
 
     def _tick(self):
-        self.icon.set_icon(*self.frames.pop(0))
-        return True if self.frames else self._again()
+        self.icon.set_icon(*self.scene.pop(0))
+        return True if self.scene else self._again()
 
     def _again(self):
         self.timer = None
@@ -160,7 +170,7 @@ class Tray:
     def __init__(self, app):
         self.app = app
         self.icon = Icon()
-        self.pulse = Pulse(self.icon)
+        self.show = Show(self.icon)
         self.notifier = Notifier()
         self.workers = ThreadPoolExecutor(max_workers=8)
         self.net = None
@@ -204,7 +214,7 @@ class Tray:
                 names = [m.name for m in net.machines
                          if m.ip in was and was[m.ip] != m.online and m.online == (name == "online")]
                 if names:
-                    self.pulse.blink("ping")
+                    self.show.blink("ping")
                     self.say(f"{', '.join(names)} {text if len(names) == 1 else text.replace('is', 'are', 1)}")
         self.refresh()
 
@@ -217,16 +227,16 @@ class Tray:
         return state["received"][0]["time"] if state["received"] else 0
 
     def _changed(self, _monitor, *files_and_event):
-        """A small file can come and go before we look, so make sure that it gets one pulse."""
+        """A small file can come and go before we look, so make sure that it gets one comet."""
         for file in files_and_event[:2]:
             name = file.get_basename() if file else ""
             if name.startswith("sending-") and name.endswith(".json") and name not in self.seen:
                 self.seen.add(name)
-                self.pulse.blink("send")
+                self.show.blink("send")
         newest = self._newest(history.read())
         if newest > self.newest:
             self.newest = newest
-            self.pulse.blink("receive")
+            self.show.blink("receive")
         self.refresh()
 
     def refresh(self):
@@ -236,7 +246,8 @@ class Tray:
         net = self.net
         sending = history.read_sending()
         moving = [name for name, active in (("receive", incoming), ("send", sending)) if active]
-        self.pulse.rest(bool(net and net.running), moving)
+        online = sum(m.online for m in net.machines) if net else 0
+        self.show.rest(bool(net and net.running), online, moving)
         shape = (self.error, net and (net.state, net.me.ip, [
             (m.name, m.ip, m.online, m.can_receive, None if m.online else core.ago(m.last_seen))
             for m in net.machines]), [f["path"] for f in state["received"]], bool(incoming), len(sending))
@@ -357,18 +368,18 @@ class Tray:
         clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
         clipboard.set_text(text, -1)
         clipboard.store()
-        self.pulse.blink("ping")
+        self.show.blink("ping")
         self.say(f"Copied {text}", icon="edit-copy")
 
     def ping(self, machines):
         def work():
             answers = list(self.workers.map(lambda m: core.ping(m.ip) or "no answer", machines))
             GLib.idle_add(self._pinged, machines, answers)
-        self.pulse.begin()
+        self.show.begin()
         threading.Thread(target=work, daemon=True).start()
 
     def _pinged(self, machines, answers):
-        self.pulse.end()
+        self.show.end()
         for machine, answer in zip(machines, answers):
             self.pings[machine.ip] = answer
             if machine.ip in self.ping_items:
@@ -395,9 +406,9 @@ class Tray:
                 core.run([direction], timeout=30)
             except core.TailscaleError as err:
                 GLib.idle_add(self.say, "That didn't work", str(err), "dialog-error")
-            GLib.idle_add(self.pulse.end)
+            GLib.idle_add(self.show.end)
             GLib.idle_add(self.poll)
-        self.pulse.begin()
+        self.show.begin()
         threading.Thread(target=work, daemon=True).start()
 
     def change_icon(self):

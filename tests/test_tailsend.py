@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -11,6 +12,7 @@ import unittest
 import zipfile
 from datetime import datetime, timezone
 from unittest import mock
+from xml.etree import ElementTree
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
@@ -210,21 +212,40 @@ class TailnetStatus(Base):
         self.assertEqual(core.load_config()["send"]["last_device"], "tab")
 
 
-class Comet(Base):
-    def test_every_frame_exists_and_pulses_return_to_green(self):
+class NightSky(Base):
+    def test_every_frame_is_drawn_and_old_ones_are_cleared(self):
+        write(self.p("icons/tail-send-busy.svg"))
+        write(self.p("icons/keep-me.svg"))
         icons.write_all(self.p("icons"))
-        for colour in icons.PULSES:
-            frames = icons.pulse(colour)
-            self.assertEqual(frames[-1], "tail-send-on")
-            for name in frames:
-                self.assertTrue(os.path.exists(self.p("icons", name + ".svg")), name)
-        self.assertTrue(os.path.exists(self.p("icons/tail-send-off.svg")))
+        there = os.listdir(self.p("icons"))
+        names = [icons.resting(n) for n in range(12)]
+        for kind in icons.FRAMES:
+            for online in range(12):
+                names += icons.frames(kind, online)
+        for name in set(names) | {"tail-send-off", "tail-send-app"}:
+            self.assertIn(name + ".svg", there)
+            ElementTree.parse(self.p("icons", name + ".svg"))
+        self.assertNotIn("tail-send-busy.svg", there)
+        self.assertIn("keep-me.svg", there)
 
-    def test_colours_start_and_end_exactly(self):
-        for colour in icons.PULSES:
-            self.assertEqual(icons.draw(colour, 0), icons.draw("on"))
-            for stop in icons.COLOURS[colour]:
-                self.assertIn(stop, icons.draw(colour))
+    def test_one_star_for_each_computer(self):
+        self.assertEqual(icons.sky(0).count(icons.LIT), 0)
+        for online in range(6):
+            lit = icons.sky(1 + online).count(icons.LIT) // 2  # a star has two shapes
+            self.assertEqual((icons.resting(online), lit), (f"tail-send-sky-{1 + online}", 1 + online))
+        self.assertEqual(icons.resting(40), "tail-send-sky-7")
+
+    def test_comets_fly_in_opposite_directions(self):
+        def height(kind, step):
+            """Where the comet's head is, from the top."""
+            drawing = icons.comet(kind, step)
+            turned = re.search(r"rotate\(180 \S+ (\S+)\)", drawing)
+            y, scale = re.search(r"translate\(\S+ (\S+)\) scale\((\S+)\)", drawing).groups()
+            return float(turned[1]) if turned else float(y) + 20 * float(scale)
+        falling = [height("receive", step) for step in range(icons.FRAMES["receive"])]
+        rising = [height("send", step) for step in range(icons.FRAMES["send"])]
+        self.assertEqual(falling, sorted(falling))
+        self.assertEqual(rising, sorted(rising, reverse=True))
 
 
 class SendingStatus(Base):
@@ -273,7 +294,7 @@ class OwnIcon(Base):
         self.assertTrue(os.path.exists(os.path.join(folder, f"{name}-send.png")))
 
     def test_the_comet_picked_by_hand_becomes_the_built_in_one(self):
-        comet = write(self.p("src/comet.svg"), icons.draw("on").encode())
+        comet = write(self.p("src/comet.svg"), icons.comet("send", 3).encode())
         self.iconset.choose(comet)
         self.assertIsNone(self.iconset.chosen())
 

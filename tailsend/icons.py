@@ -1,7 +1,8 @@
-"""The comet, in every colour it needs.
+"""The night sky in the panel.
 
-The tray pulses from green to another colour and back. Each step is a small SVG, drawn here
-from one template, so a new colour is one line in COLOURS.
+At rest the icon is a constellation, with one lit star for this computer and for each device
+that is online. Files are comets: an incoming one falls towards the home star at the lower
+left, an outgoing one leaves it. Every frame is a small SVG drawn here from a few numbers.
 """
 import math
 import os
@@ -9,95 +10,109 @@ import sys
 
 from . import core
 
-STEPS = 8
-# The gradient from the head to the tips of the tail.
-COLOURS = {
-    "on": ("#b6f7a1", "#34d178", "#0c9f6e"),
-    "off": ("#a9afb6", "#7d8590", "#5b626b"),
-    "ping": ("#f3c1ff", "#b45cf5", "#7a35f0"),
-    "receive": ("#8fe3ff", "#2f9dfb", "#4f5ff7"),
-    "send": ("#ffe98a", "#ffb01f", "#ff7a1a"),
-}
-PULSES = ("ping", "receive", "send")
-TEMPLATE = """<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
-  <defs>
-    <linearGradient id="tail" x1="48" y1="16" x2="8" y2="60" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="{0}"/>
-      <stop offset=".55" stop-color="{1}"/>
-      <stop offset="1" stop-color="{2}"/>
-    </linearGradient>
-  </defs>
-  <path fill="url(#tail)" d="M34.4 7.2C20 18 7 32 3 56 10 44 17 36.5 28 33.5 21 40 17 49 16 62 24 48 36.9 \
-41.5 51.2 34.3A16 16 0 1 0 34.4 7.2z"/>
-  <circle cx="44" cy="20" r="8.5" fill="{3}"/>
-</svg>
-"""
+# x, y and size on a 64 x 64 canvas. The first one is home, and they light up in this order.
+STARS = ((11, 52, 6.6), (27, 41, 4.4), (23, 19, 5.0), (45, 30, 5.4), (57, 48, 4.2), (54, 9, 4.8), (39, 58, 3.8))
+LINES = ((0, 1), (1, 2), (1, 3), (3, 5), (3, 4), (4, 6))
+HOME = STARS[0]
+LIT, LINE = "#c4f8b4", "#34d178"
+DIM = "#7d8590"
+PURPLE = "#c77dff"
+# The comet's gradient, from its head to the end of its tail.
+COMETS = {"receive": ("#a6e9ff", "#2f9dfb", "#4f5ff7"), "send": ("#ffe98a", "#ffb01f", "#ff7a1a")}
+PREFIX = "tail-send-"  # so that no icon theme has the same names
+FRAMES = {"ping": 10, "receive": 12, "send": 12}
+
+_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">{}</svg>\n'
+# Drawn flying to the upper right, with its head at 44, 20.
+_COMET = """<defs><linearGradient id="t" x1="48" y1="16" x2="6" y2="60" gradientUnits="userSpaceOnUse">\
+<stop offset="0" stop-color="{0}"/><stop offset=".5" stop-color="{1}"/>\
+<stop offset="1" stop-color="{2}" stop-opacity=".25"/></linearGradient></defs>\
+<g transform="{3}"><path fill="url(#t)" d="M34.4 7.2C20 18 7 32 3 56 10 44 17 36.5 28 33.5 21 40 17 49 16 62 \
+24 48 36.9 41.5 51.2 34.3A16 16 0 1 0 34.4 7.2z"/><circle cx="44" cy="20" r="8.5" fill="#fff"/></g>"""
 
 
-def _cbrt(x):  # math.cbrt needs Python 3.11
-    return x ** (1 / 3)
+def _star(x, y, size, colour):
+    """Four soft points, which still read as a star when it's three pixels wide."""
+    r, w = size * 1.35, size * 0.42
+    return (f'<path fill="{colour}" d="M{x} {y - r:.1f}Q{x + w:.1f} {y - w:.1f} {x + r:.1f} {y}Q{x + w:.1f} '
+            f'{y + w:.1f} {x} {y + r:.1f}Q{x - w:.1f} {y + w:.1f} {x - r:.1f} {y}Q{x - w:.1f} {y - w:.1f} '
+            f'{x} {y - r:.1f}z"/><circle cx="{x}" cy="{y}" r="{size * 0.62:.1f}" fill="{colour}"/>')
 
 
-def _to_lab(colour):
-    """sRGB to OKLab, where halfway between two colours also looks halfway."""
-    rgb = [int(colour[i:i + 2], 16) / 255 for i in (1, 3, 5)]
-    r, g, b = (c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in rgb)
-    l = _cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
-    m = _cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
-    s = _cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
-    return (0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
-            1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
-            0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s)
+def sky(lit, wave=None):
+    """The constellation with this many stars lit. wave is how far a ping has travelled, 0 to 1."""
+    lines = "".join(
+        f'<path d="M{STARS[a][0]} {STARS[a][1]}L{STARS[b][0]} {STARS[b][1]}" stroke-width="2.6" '
+        f'stroke="{LINE if max(a, b) < lit else DIM}" stroke-opacity="{0.75 if max(a, b) < lit else 0.45}"/>'
+        for a, b in LINES)
+    stars = []
+    for index, (x, y, size) in enumerate(STARS):
+        colour = LIT if index < lit else DIM
+        if wave is not None:
+            away = math.hypot(x - HOME[0], y - HOME[1]) / 62
+            near = max(0, 1 - abs(away - wave * 1.25) / 0.3)
+            if near > 0.25:
+                colour, size = PURPLE, size * (1 + 0.55 * near)
+        stars.append(_star(x, y, size, colour))
+    return _SVG.format(lines + "".join(stars))
 
 
-def _from_lab(light, a, b):
-    l = (light + 0.3963377774 * a + 0.2158037573 * b) ** 3
-    m = (light - 0.1055613458 * a - 0.0638541728 * b) ** 3
-    s = (light - 0.0894841775 * a - 1.2914855480 * b) ** 3
-    rgb = (4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
-           -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-           -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s)
-    out = (12.92 * c if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055 for c in rgb)
-    return "#" + "".join(f"{round(min(1, max(0, c)) * 255):02x}" for c in out)
+def comet(kind, step):
+    """One moment of a comet's flight. Near us it's large, far away it's small."""
+    along = step / (FRAMES[kind] - 1)
+    away = 1 - along if kind == "receive" else along
+    scale = 0.98 - 0.5 * away
+    # The head travels between just off home and the upper right corner.
+    x, y = 21 + 36 * away, 43 - 36 * away
+    turn = f"rotate(180 {x:.1f} {y:.1f}) " if kind == "receive" else ""
+    place = f"{turn}translate({x - 44 * scale:.1f} {y - 20 * scale:.1f}) scale({scale:.2f})"
+    # Home flares as a comet arrives or leaves.
+    flare = 1 + 0.5 * max(0, 1 - away / 0.25)
+    home = _star(HOME[0], HOME[1], HOME[2] * flare, LIT)
+    return _SVG.format(_COMET.format(*COMETS[kind], place) + home)
 
 
-def blend(start, end, amount):
-    """Green and purple meet in a dull grey, so the middle is made lighter: a glint, not a smudge."""
-    first, last = _to_lab(start), _to_lab(end)
-    light, a, b = (x + (y - x) * amount for x, y in zip(first, last))
-    lost = math.hypot(*first[1:]) * (1 - amount) + math.hypot(*last[1:]) * amount - math.hypot(a, b)
-    return _from_lab(min(0.97, light + lost * 0.9), a, b)
+def resting(online):
+    """The icon's name when nothing is happening. online counts the other devices."""
+    return f"{PREFIX}sky-{min(len(STARS), 1 + online)}"
 
 
-def draw(colour, step=STEPS):
-    """step 0 is the resting green, STEPS is the full colour."""
-    amount = (1 - math.cos(math.pi * step / STEPS)) / 2
-    stops = [blend(x, y, amount) for x, y in zip(COLOURS["on"], COLOURS[colour])]
-    return TEMPLATE.format(*stops, "#d5d9dd" if colour == "off" else "#ffffff")
+def frames(kind, online=0):
+    """The names of the frames of one ping or flight."""
+    if kind == "ping":
+        return [f"{PREFIX}ping-{min(len(STARS), 1 + online)}-{step}" for step in range(FRAMES[kind])]
+    return [f"{PREFIX}{kind}-{step}" for step in range(FRAMES[kind])]
 
 
-def pulse(colour):
-    """The names of the frames of one pulse, starting just after the resting green."""
-    up = [f"tail-send-{colour}-{step}" for step in range(1, STEPS + 1)]
-    return up + up[-2::-1] + ["tail-send-on"]
+def drawings():
+    made = {"off": sky(0), "app": _SVG.format(_COMET.format(*COMETS["send"], ""))}
+    for lit in range(1, len(STARS) + 1):
+        made[f"sky-{lit}"] = sky(lit)
+        for step in range(FRAMES["ping"]):
+            made[f"ping-{lit}-{step}"] = sky(lit, step / (FRAMES["ping"] - 1))
+    for kind in COMETS:
+        made.update({f"{kind}-{step}": comet(kind, step) for step in range(FRAMES[kind])})
+    return made
 
 
-def write_all(folder):
-    os.makedirs(folder, exist_ok=True)
-    drawings = {"on": draw("on"), "off": draw("off")}
-    drawings.update({f"{c}-{step}": draw(c, step) for c in PULSES for step in range(1, STEPS + 1)})
-    for name, text in drawings.items():
-        target = os.path.join(folder, f"tail-send-{name}.svg")
+def write_all(target):
+    os.makedirs(target, exist_ok=True)
+    made = {PREFIX + name + ".svg": text for name, text in drawings().items()}
+    for name, text in made.items():
+        path = os.path.join(target, name)
         # Rewriting a file in place goes unnoticed by panels that remember icons. Replacing it doesn't.
-        with open(target + ".new", "w", encoding="utf-8") as handle:
+        with open(path + ".new", "w", encoding="utf-8") as handle:
             handle.write(text)
-        os.replace(target + ".new", target)
+        os.replace(path + ".new", path)
+    for name in os.listdir(target):
+        if name.startswith(PREFIX) and name not in made:  # from an older version
+            os.unlink(os.path.join(target, name))
 
 
 def folder():
     """Where the drawings are. The installer makes them; a copy run from its repo makes its own."""
     installed = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "icons")
-    if os.path.exists(os.path.join(installed, f"tail-send-send-{STEPS}.svg")):
+    if os.path.exists(os.path.join(installed, resting(0) + ".svg")):
         return installed
     made = os.path.join(core.cache_dir(), "icons")
     write_all(made)
@@ -106,7 +121,7 @@ def folder():
 
 def set_window_icon(window):
     try:
-        window.set_icon_from_file(os.path.join(folder(), "tail-send-on.svg"))
+        window.set_icon_from_file(os.path.join(folder(), PREFIX + "app.svg"))
     except Exception as err:  # pylint: disable=broad-except
         print(f"no window icon: {err}")  # never worth failing to open for
 

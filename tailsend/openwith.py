@@ -76,7 +76,7 @@ def explicit(keys, kind):
 def entry_text(program, types=()):
     lines = ["[Desktop Entry]", "Type=Application", "Name=Tail Send",
              "Comment=Send files to your devices with Taildrop", f'Exec="{program}" %F',
-             "Icon=" + os.path.join(os.path.dirname(program), "icons", "tail-send-on.svg"),
+             "Icon=" + os.path.join(os.path.dirname(program), "icons", "tail-send-app.svg"),
              "Terminal=false", "Categories=Network;FileTransfer;",
              "StartupNotify=true"]
     if types:
