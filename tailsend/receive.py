@@ -1,8 +1,10 @@
 """Collects waiting Taildrop files, then exits.
 
 systemd starts this when Tailscale's inbox stops being empty, which happens as soon as
-the first byte of a file arrives. `tailscale file get --wait` then returns once the file is
-complete. Nothing here runs while no file is on its way.
+the first byte of a file arrives. We then ask tailscaled for complete files until there is one.
+Nothing here runs while no file is on its way.
+
+If tailscaled's socket can't be used, `tailscale file get` does the same job.
 """
 import fcntl
 import os
@@ -12,7 +14,7 @@ import subprocess
 import sys
 import time
 
-from . import core, history
+from . import core, history, local
 from .notify import Notifier
 from .progress import Watcher
 
@@ -28,10 +30,14 @@ class Receiver:
     def __init__(self, folder=None):
         self.folder = folder or core.download_dir()
         self.staging = os.path.join(self.folder, ".tail-send-incoming")
+        self.part = os.path.join(self.staging, ".part")    # being copied out of the inbox
+        self.ready = os.path.join(self.staging, ".ready")  # complete, about to be moved
+        self.use_socket = True
         self.notifier = Notifier()
         self.watcher = Watcher()
         self.received = []
         self.shown = None  # the last progress shown, as (time, name, percent)
+        self.beat = 0
 
     def prepare(self):
         os.makedirs(self.staging, mode=0o700, exist_ok=True)
@@ -42,7 +48,13 @@ class Receiver:
         except BlockingIOError:
             self.lock.close()
             return False
-        # Left behind by a crash or power cut. Possibly half a file, so label it as such.
+        # What a crash or power cut left behind. An unfinished copy is still whole in the inbox.
+        os.makedirs(self.ready, mode=0o700, exist_ok=True)
+        if os.path.exists(self.part):
+            os.unlink(self.part)
+        for name in sorted(os.listdir(self.ready)):
+            print(f"recovered {core.deliver(os.path.join(self.ready, name), self.folder)}")
+        # The command doesn't say how far it got, so its leftovers may be half a file.
         for path in self._staged():
             os.rename(path, path + ".incomplete")
             print(f"recovered {core.deliver(path + '.incomplete', self.folder)}")
@@ -50,10 +62,77 @@ class Receiver:
 
     def _staged(self):
         return [os.path.join(self.staging, name) for name in sorted(os.listdir(self.staging))
-                if name != ".lock"]
+                if name not in (".lock", ".part", ".ready")]
 
     def _get(self, wait):
-        """One `tailscale file get`. Returns (finished, error message or None)."""
+        """Save what is complete. With wait, until there is something.
+
+        Returns (finished, error message or None). Not finished means that it gave up waiting.
+        """
+        if self.use_socket:
+            try:
+                return self._get_by_socket(wait)
+            except local.Unavailable as err:
+                print(f"using the tailscale command: {err}")
+                self.use_socket = False
+        return self._get_by_command(wait)
+
+    def _get_by_socket(self, wait):
+        started = time.monotonic()
+        while True:
+            try:
+                files = local.waiting()
+            except local.Refused as err:
+                return True, core.explain(str(err))
+            if files:
+                return True, self._collect(files)
+            if not wait:
+                return True, None
+            waited = time.monotonic() - started
+            if waited > SLOW_AFTER:
+                self._show_progress()
+            if waited > GIVE_UP_AFTER and not self.watcher.files:
+                self.notifier.close()
+                return False, None
+            self.notifier.pause(0.1 if waited < 1 else 0.5)
+
+    def _collect(self, files):
+        """Move files from the inbox to the folder. Returns an error message or None.
+
+        The inbox copy is deleted only when ours is on the disk, and nothing is shown in the
+        folder before that worked. So a failure at any point leaves one good copy somewhere.
+        """
+        new, problem = [], None
+        for name, _ in files:
+            ready = os.path.join(self.ready, os.path.basename(name))
+            try:
+                local.fetch(name, self.part, lambda name=name: self._heartbeat(name))
+                os.rename(self.part, ready)
+                try:
+                    local.delete(name)
+                except local.Refused:
+                    os.unlink(ready)  # still in the inbox, and it would come back every time
+                    raise
+                new.append(core.deliver(ready, self.folder))
+            except local.Refused as err:
+                problem = core.explain(str(err))
+                break
+            except OSError as err:
+                problem = f"{err.strerror or err}: {name}"
+                break
+        if problem and os.path.exists(self.part):
+            os.unlink(self.part)
+        self._arrived(new)
+        return problem
+
+    def _heartbeat(self, name):
+        """Copying a large file takes a while, and the tray should know that we're alive."""
+        now = time.monotonic()
+        if now - self.beat > 2:
+            self.beat = now
+            history.set_incoming(name, 99)
+
+    def _get_by_command(self, wait):
         cmd = [core.tailscale_bin(), "file", "get", "--verbose", "--conflict=rename"]
         if wait:
             cmd.append("--wait")
@@ -127,6 +206,9 @@ class Receiver:
                 new.append(core.deliver(path, self.folder))
             else:
                 os.unlink(path)
+        self._arrived(new)
+
+    def _arrived(self, new):
         if new:
             self.received += new
             self.shown = None

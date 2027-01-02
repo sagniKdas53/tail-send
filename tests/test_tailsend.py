@@ -3,7 +3,6 @@ import hashlib
 import json
 import os
 import re
-import socket
 import sys
 import tempfile
 import threading
@@ -17,7 +16,8 @@ from xml.etree import ElementTree
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from tailsend import core, history, icons, progress, receive  # noqa: E402
+from tests.fake_tailscaled import Daemon  # noqa: E402
+from tailsend import core, history, icons, local, receive  # noqa: E402
 
 
 def write(path, data=b"hello"):
@@ -34,6 +34,8 @@ def digest(path):
 
 
 class Base(unittest.TestCase):
+    OVER_SOCKET = False
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -49,10 +51,14 @@ class Base(unittest.TestCase):
         for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
             os.environ.pop(name, None)
         self.downloads = self.p("home/Downloads")
+        self.server = None
         self.socket = self.p("tailscaled.sock")
-        patch = mock.patch.object(progress, "SOCKETS", (self.socket,))
+        patch = mock.patch.object(local, "SOCKETS", (self.socket,))
         patch.start()
         self.addCleanup(patch.stop)
+        if self.OVER_SOCKET:
+            self.serve()
+            self.addCleanup(lambda: self.assertEqual(self.commands(), [], "used the command"))
 
     def p(self, *parts):
         return os.path.join(self.root, *parts)
@@ -61,24 +67,23 @@ class Base(unittest.TestCase):
         return sorted(n for n in os.listdir(self.downloads) if not n.startswith("."))
 
 
-    def serve(self, *messages, status="200 OK"):
-        """A tailscaled that sends these notifications, in the chunked form Go uses."""
-        server = socket.socket(socket.AF_UNIX)
-        server.bind(self.socket)
-        server.listen()
-        links = [server]
-        self.addCleanup(lambda: [s.close() for s in links])
+    def serve(self, *messages, unknown=()):
+        """Start a tailscaled. Unless OVER_SOCKET, all it knows is how to report progress."""
+        if not self.server:
+            self.server = Daemon(self.root, self.socket)
+            self.addCleanup(self.server.stop)
+        self.server.messages = messages
+        self.server.unknown = unknown or (() if self.OVER_SOCKET else
+                                          ("files", "file-targets", "file-put", "status", "ping"))
+        return self.server
 
-        def work():
-            link, _ = server.accept()
-            links.append(link)
-            self.assertIn(b"Host: local-tailscaled.sock\r\n", link.recv(4096))
-            link.sendall(f"HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n\r\n".encode())
-            for message in messages:
-                body = json.dumps(message).encode() + b"\n"
-                link.sendall(b"%x\r\n%s\r\n" % (len(body), body))
-                time.sleep(0.1)
-        threading.Thread(target=work, daemon=True).start()
+    def commands(self):
+        """What the tailscale command was asked to do."""
+        try:
+            with open(self.p("commands"), encoding="utf-8") as handle:
+                return handle.read().splitlines()
+        except FileNotFoundError:
+            return []
 
 
 class Names(unittest.TestCase):
@@ -176,6 +181,14 @@ class Sending(Base):
         self.assertEqual(known, sorted(known))
         self.assertTrue(any(0 < f < 1 for f in known), seen)
 
+    def test_slow_transfer_survives_a_tailscale_that_doesnt_report_progress(self):
+        self.serve({"Version": "1"})
+        os.environ["FAKE_RATE"] = "100000"
+        with mock.patch.multiple(core, SLOW_ANSWER=0.5, NO_ANSWER=1):
+            seen = self.labels()
+        self.assertEqual(seen[-1], ("Sent shot.png", 1))
+        self.assertFalse(any("responding" in label for label, _ in seen))
+
     def test_permission_error_says_what_to_do(self):
         write(self.p("denied"))
         with self.assertRaisesRegex(core.TailscaleError, "--operator"):
@@ -218,22 +231,28 @@ class NightSky(Base):
         write(self.p("icons/keep-me.svg"))
         icons.write_all(self.p("icons"))
         there = os.listdir(self.p("icons"))
-        names = [icons.resting(n) for n in range(12)]
-        for kind in icons.FRAMES:
-            for online in range(12):
-                names += icons.frames(kind, online)
+        names = []
+        for total in range(12):
+            for online in range(total + 1):
+                names.append(icons.resting(online, total))
+                for kind in icons.FRAMES:
+                    names += icons.frames(kind, online, total)
         for name in set(names) | {"tail-send-off", "tail-send-app"}:
             self.assertIn(name + ".svg", there)
             ElementTree.parse(self.p("icons", name + ".svg"))
         self.assertNotIn("tail-send-busy.svg", there)
         self.assertIn("keep-me.svg", there)
 
-    def test_one_star_for_each_computer(self):
-        self.assertEqual(icons.sky(0).count(icons.LIT), 0)
-        for online in range(6):
-            lit = icons.sky(1 + online).count(icons.LIT) // 2  # a star has two shapes
-            self.assertEqual((icons.resting(online), lit), (f"tail-send-sky-{1 + online}", 1 + online))
-        self.assertEqual(icons.resting(40), "tail-send-sky-7")
+    def test_the_dipper_is_a_gauge(self):
+        for total in (1, 2, 7, 8, 40):
+            lit = [icons.lit_stars(online, total) for online in range(total + 1)]
+            self.assertEqual(lit, sorted(lit))
+            self.assertEqual(lit[-1], 7)                     # everything is online
+            self.assertTrue(all(1 <= n <= 6 for n in lit[:-1]))  # something isn't
+        self.assertEqual(icons.lit_stars(39, 40), 6)
+        self.assertEqual(icons.lit_stars(0, 0), 7)           # no other devices at all
+        for lit in range(8):
+            self.assertEqual(icons.sky(lit).count(icons.LIT) // 2, lit)  # a star has two shapes
 
     def test_comets_fly_in_opposite_directions(self):
         def height(kind, step):
@@ -389,7 +408,8 @@ class Receiving(Base):
         self.assertEqual(self.saved(), ["a.txt", "b.mp4"])
 
     def test_works_when_progress_is_refused(self):
-        self.serve(status="403 Forbidden")
+        self.serve(unknown=("watch-ipn-bus",) if self.OVER_SOCKET else
+                   ("watch-ipn-bus", "files", "file-targets", "file-put", "status", "ping"))
         write(self.p("inbox/a.txt"))
         receive.Receiver().run()
         self.assertEqual(self.saved(), ["a.txt"])
@@ -418,6 +438,107 @@ class Receiving(Base):
         os.rename(self.p("sent/sunset.mp4"), self.p("inbox/sunset.mp4"))
         receive.Receiver().run()
         self.assertEqual(digest(source), digest(os.path.join(self.downloads, "sunset.mp4")))
+
+
+class SendingOverSocket(Sending):
+    OVER_SOCKET = True
+
+    def test_a_file_that_shrinks_is_reported(self):
+        path = write(self.p("src/log.txt"), b"x" * 3_000_000)
+        os.environ["FAKE_RATE"] = "2000000"
+        threading.Timer(0.3, lambda: os.truncate(path, 1_500_000)).start()
+        with self.assertRaisesRegex(core.TailscaleError, "shorter"):
+            core.Transfer([path], self.device()).run()
+
+    def test_empty_file(self):
+        core.Transfer([write(self.p("src/empty"), b"")], self.device()).run()
+        self.assertEqual(os.path.getsize(self.p("sent/empty")), 0)
+
+
+class StatusOverSocket(Base):
+    OVER_SOCKET = True
+
+    def test_devices(self):
+        net = core.tailnet()
+        self.assertEqual([(m.name, m.ip, m.online) for m in net.machines],
+                         [("old-phone", "100.64.0.4", False), ("pi5", "100.64.0.3", True), ("tab", "100.64.0.2", True)])
+
+    def test_ping(self):
+        self.assertEqual(core.ping("100.64.0.3"), "4ms, direct")  # the second try found a direct path
+        self.assertEqual(core.ping("100.64.0.2"), "61ms, relayed through blr")
+        self.assertIsNone(core.ping("100.64.0.5"))
+
+
+class Fallback(Base):
+    """An older or newer Tailscale whose socket doesn't know some request."""
+
+    def test_each_part_falls_back_by_itself(self):
+        self.OVER_SOCKET = True
+        self.serve(unknown=("file-put",))
+        core.Transfer([write(self.p("src/a.txt"))], core.list_devices()[1]).run()
+        self.assertEqual(os.listdir(self.p("sent")), ["a.txt"])
+        self.assertTrue(any(c.startswith("file cp") for c in self.commands()) or self.server.calls)
+        self.serve(unknown=("status", "ping", "files"))
+        self.assertTrue(core.tailnet().running)
+        self.assertEqual(core.ping("100.64.0.3"), "4ms, direct")
+        write(self.p("inbox/b.txt"))
+        with mock.patch.object(receive, "LINGER", 1):
+            receive.Receiver().run()
+        self.assertEqual(self.saved(), ["b.txt"])
+
+    def test_no_tailscale_at_all(self):
+        os.unlink(self.p("bin/tailscale"))
+        with mock.patch.object(core, "tailscale_bin", side_effect=core.TailscaleError("Tailscale isn't installed.")):
+            with self.assertRaisesRegex(core.TailscaleError, "isn't installed"):
+                core.tailnet()
+
+
+@mock.patch.multiple(receive, LINGER=1, SLOW_AFTER=0.5, RETRY=0.5)
+class ReceivingOverSocket(Receiving):
+    OVER_SOCKET = True
+
+    def test_half_copied_file_is_not_delivered(self):
+        """The connection drops halfway. The file stays in the inbox until it works."""
+        self.server.fetch_short = True
+        write(self.p("inbox/1.txt"), b"complete")
+        seen = []
+
+        def repair():
+            seen.extend(self.saved() + os.listdir(self.p("inbox")))
+            self.server.fetch_short = False
+        threading.Timer(0.4, repair).start()
+        receive.Receiver().run()
+        self.assertEqual(seen, ["1.txt"])  # only in the inbox
+        self.assertEqual(self.saved(), ["1.txt"])
+        self.assertEqual(os.path.getsize(os.path.join(self.downloads, "1.txt")), 8)
+
+    def test_a_file_that_cant_be_deleted_isnt_saved_over_and_over(self):
+        self.server.keep_files = True
+        write(self.p("inbox/1.txt"))
+        with mock.patch.object(receive, "GIVE_UP_AFTER", 1):
+            self.assertEqual(receive.Receiver().run(), 1)
+        self.assertEqual(self.saved(), [])
+        self.assertEqual(os.listdir(self.p("inbox")), ["1.txt"])
+
+    def test_leftovers_of_a_crash_are_kept_and_labelled(self):
+        staging = os.path.join(self.downloads, ".tail-send-incoming")
+        write(os.path.join(staging, ".part"), b"half a file")      # whole in the inbox, so it can go
+        write(os.path.join(staging, ".ready", "whole.txt"), b"ok")  # already deleted from the inbox
+        write(os.path.join(staging, "old.mp4"), b"?")               # from the command, so who knows
+        write(self.p("inbox/a.txt"))
+        receive.Receiver().run()
+        self.assertEqual(self.saved(), ["a.txt", "old.mp4.incomplete", "whole.txt"])
+
+    def test_full_disk_keeps_the_file_in_the_inbox(self):
+        write(self.p("inbox/1.txt"))
+        shown = []
+        receiver = receive.Receiver()
+        with mock.patch.object(local, "fetch", side_effect=OSError(28, "No space left on device")), \
+                mock.patch.object(receive, "GIVE_UP_AFTER", 1), \
+                mock.patch.object(receiver.notifier, "show", side_effect=lambda *a, **k: shown.append(a)):
+            self.assertEqual(receiver.run(), 1)
+        self.assertEqual(os.listdir(self.p("inbox")), ["1.txt"])
+        self.assertIn("No space left", shown[0][1])
 
 
 if __name__ == "__main__":

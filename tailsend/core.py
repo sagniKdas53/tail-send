@@ -12,7 +12,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from . import progress
+from . import local, progress
 
 APP = "tail-send"
 # Taildrop refuses these in a file name, on every platform.
@@ -106,7 +106,7 @@ def explain(stderr):
                 "sudo tailscale set --operator=$USER")
     if "failed to connect to local" in low or "is tailscaled running" in low:
         return "The Tailscale service isn't running."
-    if "502 bad gateway" in low or "i/o timeout" in low or "deadline exceeded" in low:
+    if low.startswith("502") or "502 bad gateway" in low or "i/o timeout" in low or "deadline exceeded" in low:
         return "The other device didn't answer. Wake it up and check that Tailscale is connected on it."
     return text or "Tailscale stopped without saying why."
 
@@ -122,6 +122,10 @@ def run(args, timeout=15):
     return done.stdout
 
 
+def _refused(err):
+    return TailscaleError(explain(str(err)))
+
+
 # ---------------------------------------------------------------- devices
 
 @dataclass
@@ -131,6 +135,7 @@ class Device:
     online: bool
     detail: str = ""
     os: str = ""
+    id: str = ""  # only known through the socket
 
 
 def parse_targets(text):
@@ -146,7 +151,7 @@ def parse_targets(text):
     return devices
 
 
-def list_devices():
+def _devices_by_command():
     devices = parse_targets(run(["file", "cp", "--targets"]))
     try:
         peers = (json.loads(run(["status", "--json"])).get("Peer") or {}).values()
@@ -155,6 +160,31 @@ def list_devices():
     by_ip = {ip: peer for peer in peers for ip in peer.get("TailscaleIPs") or []}
     for device in devices:
         device.os = (by_ip.get(device.ip, {}).get("OS") or "").lower()
+    return devices
+
+
+def _devices_by_socket():
+    peers = {peer.get("ID"): peer for peer in (local.ask_json("GET", "status").get("Peer") or {}).values()}
+    devices = []
+    for target in local.ask_json("GET", "file-targets"):
+        node = target["Node"]
+        peer = peers.get(node["StableID"], {})
+        ips = peer.get("TailscaleIPs") or [a.split("/")[0] for a in node["Addresses"]]
+        seen = ago(peer.get("LastSeen") or "")
+        devices.append(Device(ips[0], node.get("ComputedName") or node["Name"].split(".")[0],
+                              bool(peer.get("Online", node.get("Online"))),
+                              f"Last seen {seen}" if seen else "", (peer.get("OS") or "").lower(),
+                              node["StableID"]))
+    return devices
+
+
+def list_devices():
+    try:
+        devices = _devices_by_socket()
+    except local.Refused as err:
+        raise _refused(err) from err
+    except (local.Unavailable, KeyError, TypeError, AttributeError, IndexError):
+        devices = _devices_by_command()
     return sorted(devices, key=lambda d: (not d.online, d.name.lower()))
 
 
@@ -201,7 +231,13 @@ def parse_status(text):
 
 def tailnet():
     try:
-        return parse_status(run(["status", "--json"]))
+        try:
+            text = local.ask("GET", "status")
+        except local.Unavailable:
+            text = run(["status", "--json"])
+        return parse_status(text)
+    except local.Refused as err:
+        raise _refused(err) from err
     except (ValueError, AttributeError) as err:
         raise TailscaleError("Tailscale gave an answer that Tail Send doesn't understand.") from err
 
@@ -236,8 +272,37 @@ def parse_ping(text):
     return f"{took}, relayed by a device" if via.startswith("peer-relay(") else f"{took}, direct"
 
 
+def describe_ping(result):
+    took = f"{result['LatencySeconds'] * 1000:.0f}ms"
+    if result.get("Endpoint"):
+        return f"{took}, direct"
+    if result.get("PeerRelay"):
+        return f"{took}, relayed by a device"
+    return f"{took}, relayed through {result.get('DERPRegionCode') or 'Tailscale'}"
+
+
 def ping(ip):
-    """None means no answer. The exit code says "not direct", which isn't a failure here."""
+    """None means no answer. The first replies often take a detour, so give a direct path a chance."""
+    best = None
+    for attempt in range(4):
+        try:
+            result = local.ask_json("POST", f"ping?ip={ip}&type=disco", timeout=3)
+            if result.get("Err"):
+                return best
+            best = describe_ping(result)
+            if result.get("Endpoint"):
+                return best
+        except local.Refused:  # includes running out of time
+            continue
+        except (local.Unavailable, KeyError, TypeError, AttributeError):
+            return best or _ping_by_command(ip)
+        if attempt < 3:
+            time.sleep(0.5)
+    return best
+
+
+def _ping_by_command(ip):
+    """The exit code says "not direct", which isn't a failure here."""
     try:
         done = subprocess.run([tailscale_bin(), "ping", "-c", "4", "--timeout", "3s", ip],
                               capture_output=True, text=True, errors="replace", timeout=20)
@@ -298,6 +363,39 @@ class Cancelled(Exception):
     pass
 
 
+class _CommandUpload:
+    """`tailscale file cp`, with the same methods as local.Upload."""
+    unavailable = False
+
+    def __init__(self, ip, name, path):
+        self.path = path
+        host = f"[{ip}]" if ":" in ip else ip
+        # pylint: disable=consider-using-with
+        self._err = tempfile.TemporaryFile()
+        self._proc = subprocess.Popen(
+            [tailscale_bin(), "file", "cp", f"--name={name}", "--", path, host + ":"],
+            stdin=subprocess.DEVNULL, stdout=self._err, stderr=self._err)
+        self.problem = None
+
+    def wait(self, timeout):
+        try:
+            code = self._proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            return False
+        if not self._err.closed:
+            self._err.seek(0)
+            self.problem = self._err.read().decode("utf-8", "replace") if code else None
+            self._err.close()
+        return True
+
+    def offset(self):
+        return _read_offset(self._proc.pid, self.path)
+
+    def stop(self):
+        self._proc.terminate()
+        self.wait(5)
+
+
 class Transfer:
     """Sends files one after another and reports progress through a callback.
 
@@ -310,14 +408,13 @@ class Transfer:
         self.device = device
         self.on_progress = on_progress
         self.cancelled = False
-        self._proc = None
+        self._upload = None
         self._watcher = progress.Watcher()
 
     def cancel(self):
         self.cancelled = True
-        proc = self._proc
-        if proc and proc.poll() is None:
-            proc.terminate()
+        if self._upload:
+            self._upload.stop()
 
     def run(self):
         self._watcher.start()
@@ -369,40 +466,41 @@ class Transfer:
 
     def _send(self, path, name, index):
         size = os.path.getsize(path)
-        host = f"[{self.device.ip}]" if ":" in self.device.ip else self.device.ip
         self.on_progress(index, len(self.paths), f"Waiting for {self.device.name}", None)
-        with tempfile.TemporaryFile() as err:
-            self._proc = subprocess.Popen(
-                [tailscale_bin(), "file", "cp", f"--name={name}", "--", path, host + ":"],
-                stdin=subprocess.DEVNULL, stdout=err, stderr=err)
-            best, moved = 0, time.monotonic()
-            while True:
-                try:
-                    code = self._proc.wait(timeout=0.25)
-                    break
-                except subprocess.TimeoutExpired:
-                    sent = self._sent(path, name, size)
-                if sent is not None and sent > best:
-                    best, moved = sent, time.monotonic()
-                still = time.monotonic() - moved
-                if self._watcher.connected and not best and still > NO_ANSWER:
-                    self._proc.terminate()
-                    self._proc.wait()
-                    raise TailscaleError(f"{self.device.name} didn't answer. Wake it up and check that "
-                                         "Tailscale is connected on it.")
-                self.on_progress(index, len(self.paths), *self._describe(name, best, size, still, sent is not None))
-            if self.cancelled:
-                raise Cancelled
-            if code:
-                err.seek(0)
-                raise TailscaleError(explain(err.read().decode("utf-8", "replace")))
+        if self.device.id:
+            self._upload = local.Upload(self.device.id, name, path)
+            self._follow(name, size, index)
+        if not self.device.id or self._upload.unavailable:
+            self._upload = _CommandUpload(self.device.ip, name, path)
+            self._follow(name, size, index)
+        if self.cancelled:
+            raise Cancelled
+        if self._upload.problem:
+            raise TailscaleError(explain(self._upload.problem))
         self.on_progress(index, len(self.paths), f"Sent {name}", 1)
 
-    def _sent(self, path, name, size):
+    def _follow(self, name, size, index):
+        """Report progress until the upload ends, one way or the other."""
+        best, moved = 0, time.monotonic()
+        while not self._upload.wait(0.25):
+            if self.cancelled:  # pressed just before the upload started
+                self._upload.stop()
+                return
+            sent = self._sent(name, size)
+            if sent is not None and sent > best:
+                best, moved = sent, time.monotonic()
+            still = time.monotonic() - moved
+            if self._watcher.reports_sent and not best and still > NO_ANSWER:
+                self._upload.stop()
+                raise TailscaleError(f"{self.device.name} didn't answer. Wake it up and check that "
+                                     "Tailscale is connected on it.")
+            self.on_progress(index, len(self.paths), *self._describe(name, best, size, still, sent is not None))
+
+    def _sent(self, name, size):
         """Bytes the device has taken, or None if there's no way to know."""
-        if self._watcher.connected:
+        if self._watcher.reports_sent:
             return self._watcher.sent.get(name, 0)
-        return _read_offset(self._proc.pid, path) if size >= _GUESS_FROM else None
+        return self._upload.offset() if size >= _GUESS_FROM else None
 
     def _describe(self, name, sent, size, still, known):
         device = self.device.name

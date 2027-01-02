@@ -19,7 +19,7 @@ from . import core, history, icons, iconset  # noqa: E402
 from .notify import Notifier  # noqa: E402
 
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-POLL_SECONDS = 10
+POLL_SECONDS = 30
 SHOW_RECEIVED = 8
 FRAME_MS = 100
 
@@ -66,15 +66,15 @@ class Icon:
         if self.indicator:
             self.indicator.set_menu(menu)
 
-    def still(self, state, online=0):
+    def still(self, state, online=0, total=0):
         if self.own or state == "off":
             return f"{self.base}-{state}"
-        return icons.resting(online)
+        return icons.resting(online, total)
 
-    def frames(self, state, online=0):
+    def frames(self, state, online=0, total=0):
         if self.own:
             return [self.still(state)] * 8 + [self.still("on")] * 8
-        return icons.frames(state, online)
+        return icons.frames(state, online, total)
 
     def set_icon(self, name, text):
         if (name, text) == self.name:
@@ -94,24 +94,23 @@ class Show:
 
     def __init__(self, icon):
         self.icon = icon
-        self.connected, self.online = False, 0
+        self.connected, self.online, self.total = False, 0, 0
         self.moving = []    # "receive" and "send", or both, which then take turns
         self.jobs = 0       # pings and switches that are still running
         self.once = []      # things too short to be seen otherwise, one scene each
         self.scene = []
         self.timer = None
 
-    def rest(self, connected, online, moving):
-        self.connected, self.online, self.moving = connected, online, moving
+    def rest(self, connected, online, total, moving):
+        self.connected, self.online, self.total, self.moving = connected, online, total, moving
         self.wake()
 
     def _rest_now(self):
         if not self.connected:
             self.icon.set_icon(self.icon.still("off"), "Tailscale is not connected")
             return
-        others = "no other device" if not self.online else \
-            f"{self.online} other device{'s' if self.online > 1 else ''}"
-        self.icon.set_icon(self.icon.still("on", self.online), f"Connected, {others} online")
+        self.icon.set_icon(self.icon.still("on", self.online, self.total),
+                           f"Connected, {self.online} of {self.total} other devices online")
 
     def begin(self):
         self.jobs += 1
@@ -139,7 +138,7 @@ class Show:
             self._rest_now()
             return
         self.scene = [(name, self.TEXT[state]) for state in states
-                      for name in self.icon.frames(state, self.online)]
+                      for name in self.icon.frames(state, self.online, self.total)]
         if Gtk.Settings.get_default().get_property("gtk-enable-animations"):
             self.timer = GLib.timeout_add(FRAME_MS, self._tick)
         else:
@@ -246,8 +245,8 @@ class Tray:
         net = self.net
         sending = history.read_sending()
         moving = [name for name, active in (("receive", incoming), ("send", sending)) if active]
-        online = sum(m.online for m in net.machines) if net else 0
-        self.show.rest(bool(net and net.running), online, moving)
+        machines = net.machines if net else []
+        self.show.rest(bool(net and net.running), sum(m.online for m in machines), len(machines), moving)
         shape = (self.error, net and (net.state, net.me.ip, [
             (m.name, m.ip, m.online, m.can_receive, None if m.online else core.ago(m.last_seen))
             for m in net.machines]), [f["path"] for f in state["received"]], bool(incoming), len(sending))

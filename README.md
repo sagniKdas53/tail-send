@@ -39,13 +39,15 @@ The tray icon starts when you log in. Its menu has:
 ![ping](icons/tail-send-ping.svg) ![receiving](icons/tail-send-receive.svg)
 ![sending](icons/tail-send-send.svg)
 
-The icon is a night sky. This computer is the bright star at the lower left, and another star
-lights up for each device that is online, up to seven in all.
+The icon is the Big Dipper, used as a gauge. The more of your devices are online, the more of its
+stars are lit. It glows when every one is, and as long as one is missing, at least one star is dim.
 
 - a **ping** spreads through the stars in purple
-- a file coming in is a **blue comet** falling towards home
-- a file going out is an **amber comet** leaving it
+- a file coming in is a **blue comet** falling towards the end of the handle
+- a file going out is an **amber comet** leaving from there
 - without a connection, all the stars are grey
+
+Devices are checked every 30 seconds.
 
 It's all drawn by `tailsend/icons.py` during installation. The files in `icons/` are only previews.
 
@@ -62,8 +64,13 @@ this in `~/.config/tail-send/config.ini`:
 `tail-receive`, which waits until it's complete, moves it to Downloads, shows a notification
 and exits soon after. The tray icon only displays this, so files also arrive without it.
 
-The percentage comes from `tailscaled`'s local socket, an interface that Tailscale may change. If
-it does, files still arrive, without the percentage.
+A file is deleted from the inbox only once it's complete and written to your disk.
+
+## How it talks to Tailscale
+
+Through `tailscaled`'s local socket, like the `tailscale` command does. Tailscale doesn't promise
+to keep that interface the same, so if a request isn't understood, Tail Send runs the command for it
+instead. Connecting and disconnecting always use the command.
 
 ## What the installer changes
 
@@ -99,4 +106,4 @@ which hasn't made or endorsed it.
     /usr/bin/python3 -m unittest discover tests
     BIG=1 /usr/bin/python3 -m unittest discover tests    # adds a 1.5 GB file
 
-They use a stand-in for the `tailscale` command, not a real tailnet.
+They use stand-ins for the `tailscale` command and for `tailscaled`'s socket, not a real tailnet.

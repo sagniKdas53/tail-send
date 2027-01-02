@@ -14,6 +14,8 @@ ROOT = os.environ["FAKE_TS"]
 INBOX, SENT = os.path.join(ROOT, "inbox"), os.path.join(ROOT, "sent")
 BAD = re.compile(r'[\\/:*"<>|]')
 args = sys.argv[1:]
+with open(os.path.join(ROOT, "commands"), "a", encoding="utf-8") as record:
+    record.write(" ".join(args) + "\n")
 
 
 def fail(text):

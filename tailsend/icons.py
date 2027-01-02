@@ -1,8 +1,9 @@
 """The night sky in the panel.
 
-At rest the icon is a constellation, with one lit star for this computer and for each device
-that is online. Files are comets: an incoming one falls towards the home star at the lower
-left, an outgoing one leaves it. Every frame is a small SVG drawn here from a few numbers.
+At rest the icon is the Big Dipper, used as a gauge: the more of your devices are online, the more
+of its stars are lit, and it glows when all of them are. Files are comets. An incoming one falls
+towards the end of the handle at the lower left, an outgoing one leaves from there. Every frame is
+a small SVG drawn here from a few numbers.
 """
 import math
 import os
@@ -10,9 +11,11 @@ import sys
 
 from . import core
 
-# x, y and size on a 64 x 64 canvas. The first one is home, and they light up in this order.
-STARS = ((11, 52, 6.6), (27, 41, 4.4), (23, 19, 5.0), (45, 30, 5.4), (57, 48, 4.2), (54, 9, 4.8), (39, 58, 3.8))
-LINES = ((0, 1), (1, 2), (1, 3), (3, 5), (3, 4), (4, 6))
+# The Big Dipper, tilted to fill a 64 x 64 canvas, with its bowl a bit deeper than in the real sky so
+# that it stays open in a small icon: x, y and size. They light up in this order, from the end of
+# the handle (Alkaid) to the front of the bowl (Dubhe).
+STARS = ((8, 54, 5.8), (12, 39, 4.4), (21, 29, 4.6), (33, 24, 3.9), (39, 39, 4.5), (57, 32, 4.7), (55, 10, 5.8))
+LINES = ((0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 3))
 HOME = STARS[0]
 LIT, LINE = "#c4f8b4", "#34d178"
 DIM = "#7d8590"
@@ -40,10 +43,13 @@ def _star(x, y, size, colour):
 
 
 def sky(lit, wave=None):
-    """The constellation with this many stars lit. wave is how far a ping has travelled, 0 to 1."""
+    """The Dipper with this many stars lit. wave is how far a ping has travelled, 0 to 1."""
+    full = lit == len(STARS)
+    glow = "".join(f'<circle cx="{x}" cy="{y}" r="{size * 1.75:.1f}" fill="{LINE}" fill-opacity=".38"/>'
+                   for x, y, size in STARS) if full else ""
     lines = "".join(
         f'<path d="M{STARS[a][0]} {STARS[a][1]}L{STARS[b][0]} {STARS[b][1]}" stroke-width="2.6" '
-        f'stroke="{LINE if max(a, b) < lit else DIM}" stroke-opacity="{0.75 if max(a, b) < lit else 0.45}"/>'
+        f'stroke="{LINE if max(a, b) < lit else DIM}" stroke-opacity="{1 if full else 0.75 if max(a, b) < lit else 0.45}"/>'
         for a, b in LINES)
     stars = []
     for index, (x, y, size) in enumerate(STARS):
@@ -54,7 +60,7 @@ def sky(lit, wave=None):
             if near > 0.25:
                 colour, size = PURPLE, size * (1 + 0.55 * near)
         stars.append(_star(x, y, size, colour))
-    return _SVG.format(lines + "".join(stars))
+    return _SVG.format(glow + lines + "".join(stars))
 
 
 def comet(kind, step):
@@ -72,15 +78,25 @@ def comet(kind, step):
     return _SVG.format(_COMET.format(*COMETS[kind], place) + home)
 
 
-def resting(online):
-    """The icon's name when nothing is happening. online counts the other devices."""
-    return f"{PREFIX}sky-{min(len(STARS), 1 + online)}"
+def lit_stars(online, total):
+    """How much of the Dipper to light for this many of your other devices.
+
+    This computer counts too. All seven only when everything is online, and always at least one.
+    """
+    if online >= total:
+        return len(STARS)
+    return max(1, min(len(STARS) - 1, round(len(STARS) * (online + 1) / (total + 1))))
 
 
-def frames(kind, online=0):
+def resting(online, total):
+    """The icon's name when nothing is happening."""
+    return f"{PREFIX}sky-{lit_stars(online, total)}"
+
+
+def frames(kind, online=0, total=0):
     """The names of the frames of one ping or flight."""
     if kind == "ping":
-        return [f"{PREFIX}ping-{min(len(STARS), 1 + online)}-{step}" for step in range(FRAMES[kind])]
+        return [f"{PREFIX}ping-{lit_stars(online, total)}-{step}" for step in range(FRAMES[kind])]
     return [f"{PREFIX}{kind}-{step}" for step in range(FRAMES[kind])]
 
 
@@ -112,7 +128,7 @@ def write_all(target):
 def folder():
     """Where the drawings are. The installer makes them; a copy run from its repo makes its own."""
     installed = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "icons")
-    if os.path.exists(os.path.join(installed, resting(0) + ".svg")):
+    if os.path.exists(os.path.join(installed, PREFIX + "sky-1.svg")):
         return installed
     made = os.path.join(core.cache_dir(), "icons")
     write_all(made)

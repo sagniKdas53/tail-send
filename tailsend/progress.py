@@ -10,7 +10,7 @@ import threading
 import urllib.parse
 from dataclasses import dataclass
 
-SOCKETS = ("/run/tailscale/tailscaled.sock", "/var/run/tailscale/tailscaled.sock")
+from . import local
 
 
 @dataclass
@@ -22,23 +22,6 @@ class Incoming:
     @property
     def percent(self):
         return min(99, self.received * 100 // self.size) if self.size > 0 else None
-
-
-class _Local(http.client.HTTPConnection):
-    def __init__(self):
-        super().__init__("local-tailscaled.sock")  # the only host name tailscaled accepts
-
-    def connect(self):
-        error = None
-        for path in SOCKETS:
-            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            try:
-                self.sock.connect(path)
-                return
-            except OSError as err:
-                self.sock.close()
-                error = err
-        raise error
 
 
 def parse_incoming(data):
@@ -53,13 +36,17 @@ def parse_outgoing(data):
 
 
 class Watcher(threading.Thread):
-    """files is what is arriving and sent is what is leaving. connected says if they're known."""
+    """files is what is arriving and sent is what is leaving.
+
+    reports_sent is only true once Tailscale has said something about outgoing files. Versions
+    that never do must not look like a device that isn't answering.
+    """
 
     def __init__(self):
         super().__init__(daemon=True)
         self.files = []
         self.sent = {}
-        self.connected = False
+        self.reports_sent = False
         self._link = None
 
     def stop(self):
@@ -69,27 +56,27 @@ class Watcher(threading.Thread):
             pass
 
     def run(self):
-        link = self._link = _Local()
+        link = self._link = local.Connection()
         reply = None
         try:
-            link.request("GET", "/localapi/v0/watch-ipn-bus?mask=0")
+            link.request("GET", local.API + "watch-ipn-bus?mask=0")
             sock = link.sock  # http.client lets go of it once the reply starts
             reply = link.getresponse()
             link.sock = sock
             if reply.status != 200:
                 print(f"no progress details: Tailscale answered {reply.status}")
                 return
-            self.connected = True
             while line := reply.readline():
                 data = json.loads(line)
                 if data.get("IncomingFiles") is not None:
                     self.files = parse_incoming(data["IncomingFiles"])
                 if data.get("OutgoingFiles") is not None:
                     self.sent = parse_outgoing(data["OutgoingFiles"])
-        except (OSError, http.client.HTTPException, ValueError, AttributeError, TypeError) as err:
+                    self.reports_sent = True
+        except (local.Unavailable, OSError, http.client.HTTPException, ValueError, AttributeError, TypeError) as err:
             print(f"no progress details: {err}")
         finally:
-            self.connected = False
+            self.reports_sent = False
             self.files = []
             self.sent = {}
             if reply:
